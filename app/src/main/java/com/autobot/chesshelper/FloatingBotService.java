@@ -30,7 +30,10 @@ import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.TextView;
+
 import java.nio.ByteBuffer;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class FloatingBotService extends Service {
     private static final String CHANNEL_ID = "ChessBotChannel";
@@ -38,8 +41,9 @@ public class FloatingBotService extends Service {
     private static final long AD_CHECK_INTERVAL_MS = 120000L; // 2 minutes
     private static final long LOOP_INTERVAL_MS = 1800L;
     private static final long OPPONENT_WAIT_TIMEOUT_MS = 4000L;
+    private static final long REDIRECT_RECOVERY_COOLDOWN_MS = 4000L;
 
-    private static final int TEMPLATE_DIM = 16;
+    private static final int TEMPLATE_DIM = 20;
     private static final int TEMPLATE_SIZE = TEMPLATE_DIM * TEMPLATE_DIM;
     private static final int[] PIECE_IDS = {1, 2, 3, 4, 5, 6, -1, -2, -3, -4, -5, -6};
 
@@ -66,22 +70,34 @@ public class FloatingBotService extends Service {
     private PowerManager.WakeLock wakeLock;
 
     private int screenW, screenH, screenDpi;
-    private boolean isBotRunning = false;
+    private volatile boolean isBotRunning = false;
+    private volatile boolean isProcessingFrame = false;
+    private volatile boolean isDispatchingMove = false;
+    private volatile boolean playAsWhite = true;
+
     private boolean inAdMode = false;
     private boolean isWaitingForOpponent = false;
-    private boolean isDispatchingMove = false;
     private boolean templatesLearned = false;
-    private boolean playAsWhite = true;
     private boolean bottomIsWhite = true;
+    private boolean gameSyncedWithChessLib = false;
+
     private long lastAdCloseCheckTime = 0L;
     private long ourMoveTimestamp = 0L;
+    private long lastRedirectRecoveryTime = 0L;
+    private String chessPackageName = null;
 
     private int[][] lastBoardAfterOurMove = null;
+    private int[][] occupancyBeforeOurMove = null;
+    private int[] lastAttemptedMove = null;
+    private int[] excludedMove = null;
+    private int sameMoveRetryCount = 0;
+
     private Bitmap lastCapturedBmp = null;
     private final int[][] whiteTemplates = new int[7][TEMPLATE_SIZE];
     private final int[][] blackTemplates = new int[7][TEMPLATE_SIZE];
 
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final ExecutorService botExecutor = Executors.newSingleThreadExecutor();
     private final ChessEngine chessEngine = new ChessEngine();
 
     @Override
@@ -146,7 +162,7 @@ public class FloatingBotService extends Service {
         tvState = floatView.findViewById(R.id.tv_float_state);
         Button btnClose = floatView.findViewById(R.id.btn_close_float);
         updateSideButtonUI();
-        tvState.setText(templatesLearned ? " IDLE|LEARNED " : " IDLE ");
+        setStateText(templatesLearned ? " IDLE|LEARNED " : " IDLE ");
 
         btnToggle.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -155,16 +171,13 @@ public class FloatingBotService extends Service {
                 if (isBotRunning) {
                     btnToggle.setText("STOP");
                     btnToggle.setBackgroundColor(Color.parseColor("#E65100"));
-                    tvState.setText(templatesLearned ? " RUN|LEARNED " : " RUN|NO_TPL ");
-                    chessEngine.resetBoard();
-                    isWaitingForOpponent = false;
-                    isDispatchingMove = false;
-                    lastBoardAfterOurMove = null;
+                    setStateText(templatesLearned ? " RUN|LEARNED " : " RUN|NO_TPL ");
+                    resetBotTrackingState();
                     handler.post(botRunnable);
                 } else {
                     btnToggle.setText("START");
                     btnToggle.setBackgroundColor(Color.parseColor("#4CAF50"));
-                    tvState.setText(templatesLearned ? " PAUSED|LEARNED " : " PAUSED ");
+                    setStateText(templatesLearned ? " PAUSED|LEARNED " : " PAUSED ");
                     handler.removeCallbacks(botRunnable);
                 }
             }
@@ -176,12 +189,16 @@ public class FloatingBotService extends Service {
                 playAsWhite = !playAsWhite;
                 isWaitingForOpponent = false;
                 lastBoardAfterOurMove = null;
+                lastAttemptedMove = null;
+                occupancyBeforeOurMove = null;
+                excludedMove = null;
+                sameMoveRetryCount = 0;
                 updateSideButtonUI();
                 String sideTag = playAsWhite ? "W" : "B";
                 if (isBotRunning) {
-                    tvState.setText((templatesLearned ? " LEARNED|" : " NO_TPL|") + sideTag + " ");
+                    setStateText((templatesLearned ? " LEARNED|" : " NO_TPL|") + sideTag + " ");
                 } else {
-                    tvState.setText(" IDLE|" + sideTag + " ");
+                    setStateText(" IDLE|" + sideTag + " ");
                 }
             }
         });
@@ -215,6 +232,32 @@ public class FloatingBotService extends Service {
                 return false;
             }
         });
+    }
+
+    private void resetBotTrackingState() {
+        chessEngine.resetBoard();
+        gameSyncedWithChessLib = false;
+        isWaitingForOpponent = false;
+        isDispatchingMove = false;
+        lastBoardAfterOurMove = null;
+        occupancyBeforeOurMove = null;
+        lastAttemptedMove = null;
+        excludedMove = null;
+        sameMoveRetryCount = 0;
+    }
+
+    private void setStateText(final String text) {
+        if (tvState == null) return;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            tvState.setText(text);
+        } else {
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (tvState != null) tvState.setText(text);
+                }
+            });
+        }
     }
 
     private void updateSideButtonUI() {
@@ -252,9 +295,19 @@ public class FloatingBotService extends Service {
         @Override
         public void run() {
             if (!isBotRunning) return;
-            try {
-                processScreenFrame();
-            } catch (Exception ignored) {
+            if (!isProcessingFrame && !isDispatchingMove) {
+                isProcessingFrame = true;
+                botExecutor.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            processScreenFrame();
+                        } catch (Exception ignored) {
+                        } finally {
+                            isProcessingFrame = false;
+                        }
+                    }
+                });
             }
             handler.postDelayed(this, LOOP_INTERVAL_MS);
         }
@@ -292,7 +345,7 @@ public class FloatingBotService extends Service {
 
     private void processScreenFrame() {
         if (!AutoClickService.isConnected()) {
-            tvState.setText("NO_ACC");
+            setStateText("NO_ACC");
             return;
         }
 
@@ -301,12 +354,14 @@ public class FloatingBotService extends Service {
 
         if (isGameOverPopupVisible(bmp)) {
             inAdMode = false;
-            isWaitingForOpponent = false;
-            isDispatchingMove = false;
-            lastBoardAfterOurMove = null;
-            tvState.setText(templatesLearned ? " POPUP|LEARNED " : " POPUP ");
-            AutoClickService.tap(screenW * 0.58f, screenH * 0.625f);
-            chessEngine.resetBoard();
+            resetBotTrackingState();
+            setStateText(templatesLearned ? " POPUP|LEARNED " : " POPUP ");
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    AutoClickService.tap(screenW * 0.58f, screenH * 0.625f);
+                }
+            });
             lastAdCloseCheckTime = System.currentTimeMillis();
             bmp.recycle();
             return;
@@ -314,6 +369,7 @@ public class FloatingBotService extends Service {
 
         if (isChessBoardVisible(bmp)) {
             inAdMode = false;
+            recordChessPackageName();
             float[] bounds = detectBoardBounds(bmp);
             playBestChessMove(bmp, bounds);
             bmp.recycle();
@@ -324,13 +380,48 @@ public class FloatingBotService extends Service {
             inAdMode = true;
             lastAdCloseCheckTime = System.currentTimeMillis();
         }
-        tvState.setText(templatesLearned ? " AD|LEARNED " : " AD ");
+        setStateText(templatesLearned ? " AD|LEARNED " : " AD ");
+
         long now = System.currentTimeMillis();
+        if (AutoClickService.isRedirectedExternally(chessPackageName)) {
+            if (now - lastRedirectRecoveryTime >= REDIRECT_RECOVERY_COOLDOWN_MS) {
+                lastRedirectRecoveryTime = now;
+                setStateText(" RECOVER ");
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        AutoClickService.recoverFromExternalRedirect(chessPackageName, null);
+                    }
+                });
+            }
+            bmp.recycle();
+            return;
+        }
+
         if (now - lastAdCloseCheckTime >= AD_CHECK_INTERVAL_MS) {
             lastAdCloseCheckTime = now;
-            closeRewardAd();
+            setStateText(" AD_SKIP ");
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    AutoClickService.recoverFromExternalRedirect(chessPackageName, new Runnable() {
+                        @Override
+                        public void run() {
+                            AutoClickService.dismissAdViaAccessibility(screenW, screenH);
+                        }
+                    });
+                }
+            });
         }
         bmp.recycle();
+    }
+
+    private void recordChessPackageName() {
+        String fg = AutoClickService.getForegroundPackageName();
+        if (fg == null || fg.isEmpty()) return;
+        if (fg.equals(getPackageName()) || fg.equals("com.android.systemui")) return;
+        if (fg.equals("com.android.vending") || fg.contains("browser") || fg.contains("chrome")) return;
+        chessPackageName = fg;
     }
 
     private boolean isGameOverPopupVisible(Bitmap bmp) {
@@ -384,11 +475,6 @@ public class FloatingBotService extends Service {
         return alternations >= 4;
     }
 
-    /**
-     * Anchors the 8x8 board at screenW * 0.944f centered, and fine-tunes by at most +/- 2%
-     * using only the middle empty rows (r = 3, 4) alternation so top/bottom captured-piece
-     * trays never distort the board bounds.
-     */
     private float[] detectBoardBounds(Bitmap bmp) {
         float boardSize = screenW * 0.944f;
         float baseLeft = (screenW - boardSize) / 2f;
@@ -450,30 +536,14 @@ public class FloatingBotService extends Service {
         return (evenSum / evenCount) - (oddSum / oddCount);
     }
 
-    private void closeRewardAd() {
-        AutoClickService.tap(screenW * 0.93f, screenH * 0.06f);
-        handler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                AutoClickService.tap(screenW * 0.07f, screenH * 0.06f);
-            }
-        }, 700);
-        handler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                AutoClickService.tap(screenW * 0.92f, screenH * 0.10f);
-            }
-        }, 1400);
-    }
-
     private void playBestChessMove(Bitmap bmp, float[] bounds) {
         if (isDispatchingMove) return;
 
-        float boardLeft = bounds[0];
-        float boardTop = bounds[1];
-        float cellSize = (bounds[2] - bounds[0]) / 8f;
+        final float boardLeft = bounds[0];
+        final float boardTop = bounds[1];
+        final float cellSize = (bounds[2] - bounds[0]) / 8f;
 
-        // 1. Detect color occupancy in screen coordinates (1 = White, -1 = Black, 0 = Empty)
+        // 1. Detect 8x8 color occupancy in screen coordinates (1 = White, -1 = Black, 0 = Empty)
         int[][] occScreen = new int[8][8];
         for (int r = 0; r < 8; r++) {
             for (int c = 0; c < 8; c++) {
@@ -481,17 +551,7 @@ public class FloatingBotService extends Service {
             }
         }
 
-        // 2. Auto-detect board orientation (bottomIsWhite) and check starting board
         bottomIsWhite = detectBottomIsWhite(occScreen);
-        if (isStartingBoardOccupancy(occScreen)) {
-            learnTemplatesFromStartingBoard(bmp, boardLeft, boardTop, cellSize, bottomIsWhite);
-            if (!isWaitingForOpponent) {
-                chessEngine.resetBoard();
-                lastBoardAfterOurMove = null;
-            }
-        }
-
-        // 3. Map occupancy / piece classifications into standard engine board coordinates
         int[][] occEngine = new int[8][8];
         for (int sr = 0; sr < 8; sr++) {
             for (int sc = 0; sc < 8; sc++) {
@@ -501,45 +561,91 @@ public class FloatingBotService extends Service {
             }
         }
 
-        int[][] detectedBoard;
-        if (templatesLearned) {
-            detectedBoard = new int[8][8];
-            for (int sr = 0; sr < 8; sr++) {
-                for (int sc = 0; sc < 8; sc++) {
-                    int er = bottomIsWhite ? sr : (7 - sr);
-                    int ec = bottomIsWhite ? sc : (7 - sc);
-                    if (occScreen[sr][sc] == 0) {
-                        detectedBoard[er][ec] = 0;
-                    } else {
-                        detectedBoard[er][ec] = classifyPieceFromTemplate(
-                                bmp, boardLeft, boardTop, cellSize, sr, sc, occScreen[sr][sc]);
+        // 2. Learn 20x20 templates & anchor chesslib board when starting position is visible
+        if (isStartingBoardOccupancy(occScreen)) {
+            learnTemplatesFromStartingBoard(bmp, boardLeft, boardTop, cellSize, bottomIsWhite);
+            if (!isWaitingForOpponent) {
+                chessEngine.resetBoard();
+                gameSyncedWithChessLib = true;
+                lastBoardAfterOurMove = null;
+                lastAttemptedMove = null;
+                occupancyBeforeOurMove = null;
+                excludedMove = null;
+                sameMoveRetryCount = 0;
+            }
+        }
+
+        // 3. Infinite-loop prevention & hybrid move tracking
+        if (isWaitingForOpponent && occupancyBeforeOurMove != null && lastAttemptedMove != null) {
+            boolean anyChanged = hasAnyOccupancyChanged(occupancyBeforeOurMove, occEngine);
+            if (!anyChanged) {
+                // Our tapped move never moved a piece on screen -> undo unapplied move in engine
+                if (!chessEngine.matchesOccupancy(occEngine)) {
+                    chessEngine.undoLastMove();
+                }
+                isWaitingForOpponent = false;
+                sameMoveRetryCount++;
+
+                if (sameMoveRetryCount >= 2) {
+                    // Clear any stuck selection highlight by tapping an empty square, then exclude failed move
+                    tapNeutralEmptySquare(occScreen, boardLeft, boardTop, cellSize);
+                    excludedMove = lastAttemptedMove;
+                    sameMoveRetryCount = 0;
+                    lastAttemptedMove = null;
+                    occupancyBeforeOurMove = null;
+                    setStateText(" UNSTICK ");
+                    return;
+                }
+            } else {
+                // Screen changed: our move took effect!
+                sameMoveRetryCount = 0;
+                excludedMove = null;
+
+                boolean oppSynced = gameSyncedWithChessLib
+                        && !chessEngine.matchesOccupancy(occEngine)
+                        && chessEngine.syncWithOpponentMove(occEngine, !playAsWhite);
+
+                if (oppSynced) {
+                    isWaitingForOpponent = false;
+                } else if (chessEngine.matchesOccupancy(occEngine)) {
+                    // Our move is on screen, still waiting for opponent's reply
+                    boolean timedOut = (System.currentTimeMillis() - ourMoveTimestamp) >= OPPONENT_WAIT_TIMEOUT_MS;
+                    if (!timedOut) {
+                        String tplTag = templatesLearned ? "LEARNED" : "NO_TPL";
+                        String oppTag = playAsWhite ? "BLK" : "WHT";
+                        setStateText(" " + tplTag + "|" + oppTag + " ");
+                        return;
                     }
+                    isWaitingForOpponent = false;
+                } else if (lastBoardAfterOurMove != null
+                        && hasOpponentMoved(lastBoardAfterOurMove, occEngine, !playAsWhite)) {
+                    isWaitingForOpponent = false;
+                } else if ((System.currentTimeMillis() - ourMoveTimestamp) < OPPONENT_WAIT_TIMEOUT_MS) {
+                    String tplTag = templatesLearned ? "LEARNED" : "NO_TPL";
+                    String oppTag = playAsWhite ? "BLK" : "WHT";
+                    setStateText(" " + tplTag + "|" + oppTag + " ");
+                    return;
+                } else {
+                    isWaitingForOpponent = false;
                 }
             }
-            chessEngine.setBoard(detectedBoard);
-        } else {
-            // Occupancy-only fallback: never block moves when templates aren't learned yet
-            chessEngine.syncWithOccupancy(occEngine, !playAsWhite);
-            detectedBoard = reconcileBoardWithOccupancy(chessEngine.getBoardCopy(), occEngine);
-            chessEngine.setBoard(detectedBoard);
         }
 
-        // 4. Wait until opponent AI moves (or 4-second timeout fallback) to prevent double-moves
-        if (isWaitingForOpponent && lastBoardAfterOurMove != null) {
-            boolean opponentMoved = hasOpponentMoved(lastBoardAfterOurMove, occEngine, !playAsWhite);
-            boolean timedOut = (System.currentTimeMillis() - ourMoveTimestamp) >= OPPONENT_WAIT_TIMEOUT_MS;
-            if (!opponentMoved && !timedOut) {
-                String tplTag = templatesLearned ? "LEARNED" : "NO_TPL";
-                String oppTag = playAsWhite ? "BLK" : "WHT";
-                tvState.setText(" " + tplTag + "|" + oppTag + " ");
-                return;
+        // 4. Sync chesslib board using hybrid legal-move diff, falling back to 20x20 templates
+        if (!gameSyncedWithChessLib || !chessEngine.matchesOccupancy(occEngine)) {
+            boolean synced = gameSyncedWithChessLib
+                    && chessEngine.syncWithOpponentMove(occEngine, !playAsWhite);
+            if (!synced) {
+                gameSyncedWithChessLib = resyncBoardFromTemplatesOrOccupancy(
+                        bmp, boardLeft, boardTop, cellSize, occScreen, occEngine);
             }
-            isWaitingForOpponent = false;
         }
 
-        final int[] move = chessEngine.getBestMove(playAsWhite, 3);
+        // 5. Compute best strictly-legal move (Depth-4 Alpha-Beta + Quiescence over chesslib)
+        final int[] move = chessEngine.getBestMove(playAsWhite, excludedMove);
+        excludedMove = null;
         if (move == null) {
-            tvState.setText(" NO_MOVE ");
+            setStateText(" NO_MOVE ");
             return;
         }
 
@@ -553,37 +659,108 @@ public class FloatingBotService extends Service {
         final float toX = boardLeft + (scrTc + 0.5f) * cellSize;
         final float toY = boardTop + (scrTr + 0.5f) * cellSize;
 
+        occupancyBeforeOurMove = copyGrid(occEngine);
+        lastAttemptedMove = move;
         isDispatchingMove = true;
-        tvState.setText(" MOVE " + scrFr + scrFc + "-" + scrTr + scrTc + " ");
-        AutoClickService.tap(fromX, fromY);
-        handler.postDelayed(new Runnable() {
+        setStateText(" MOVE " + scrFr + scrFc + "-" + scrTr + scrTc + " ");
+
+        handler.post(new Runnable() {
             @Override
             public void run() {
-                AutoClickService.tap(toX, toY);
-                chessEngine.applyMove(move[0], move[1], move[2], move[3]);
-                lastBoardAfterOurMove = chessEngine.getBoardCopy();
-                isWaitingForOpponent = true;
-                ourMoveTimestamp = System.currentTimeMillis();
-                isDispatchingMove = false;
+                AutoClickService.tap(fromX, fromY);
+                handler.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        AutoClickService.tap(toX, toY);
+                        chessEngine.applyMove(move[0], move[1], move[2], move[3]);
+                        lastBoardAfterOurMove = chessEngine.getBoardCopy();
+                        isWaitingForOpponent = true;
+                        ourMoveTimestamp = System.currentTimeMillis();
+                        isDispatchingMove = false;
+                    }
+                }, 380);
             }
-        }, 380);
+        });
     }
 
-    private int[][] reconcileBoardWithOccupancy(int[][] engineBoard, int[][] occEngine) {
-        int[][] out = new int[8][8];
-        for (int r = 0; r < 8; r++) {
-            for (int c = 0; c < 8; c++) {
-                int occ = occEngine[r][c];
-                if (occ == 0) {
-                    out[r][c] = 0;
-                } else if ((occ > 0 && engineBoard[r][c] > 0) || (occ < 0 && engineBoard[r][c] < 0)) {
-                    out[r][c] = engineBoard[r][c];
-                } else {
-                    out[r][c] = occ;
+    private boolean resyncBoardFromTemplatesOrOccupancy(
+            Bitmap bmp, float boardLeft, float boardTop, float cellSize,
+            int[][] occScreen, int[][] occEngine) {
+        int[][] boardPieces = new int[8][8];
+        if (templatesLearned) {
+            for (int sr = 0; sr < 8; sr++) {
+                for (int sc = 0; sc < 8; sc++) {
+                    int er = bottomIsWhite ? sr : (7 - sr);
+                    int ec = bottomIsWhite ? sc : (7 - sc);
+                    if (occScreen[sr][sc] == 0) {
+                        boardPieces[er][ec] = 0;
+                    } else {
+                        boardPieces[er][ec] = classifyPieceFromTemplate(
+                                bmp, boardLeft, boardTop, cellSize, sr, sc, occScreen[sr][sc]);
+                    }
+                }
+            }
+        } else {
+            int[][] existing = chessEngine.getBoardCopy();
+            for (int r = 0; r < 8; r++) {
+                for (int c = 0; c < 8; c++) {
+                    int occ = occEngine[r][c];
+                    if (occ == 0) {
+                        boardPieces[r][c] = 0;
+                    } else if ((occ > 0 && existing[r][c] > 0) || (occ < 0 && existing[r][c] < 0)) {
+                        boardPieces[r][c] = existing[r][c];
+                    } else {
+                        boardPieces[r][c] = occ;
+                    }
                 }
             }
         }
-        return out;
+        return chessEngine.setBoardFromDetectedPieces(boardPieces, playAsWhite);
+    }
+
+    private void tapNeutralEmptySquare(
+            int[][] occScreen, float boardLeft, float boardTop, float cellSize) {
+        int targetR = -1, targetC = -1;
+        int[] prefRows = {3, 4, 2, 5, 1, 6, 0, 7};
+        for (int r : prefRows) {
+            for (int c = 0; c < 8; c++) {
+                if (occScreen[r][c] == 0) {
+                    targetR = r;
+                    targetC = c;
+                    break;
+                }
+            }
+            if (targetR != -1) break;
+        }
+        if (targetR == -1) {
+            targetR = 3;
+            targetC = 3;
+        }
+        final float nx = boardLeft + (targetC + 0.5f) * cellSize;
+        final float ny = boardTop + (targetR + 0.5f) * cellSize;
+        handler.post(new Runnable() {
+            @Override
+            public void run() {
+                AutoClickService.tap(nx, ny);
+            }
+        });
+    }
+
+    private boolean hasAnyOccupancyChanged(int[][] prevOcc, int[][] curOcc) {
+        for (int r = 0; r < 8; r++) {
+            for (int c = 0; c < 8; c++) {
+                if (prevOcc[r][c] != curOcc[r][c]) return true;
+            }
+        }
+        return false;
+    }
+
+    private int[][] copyGrid(int[][] src) {
+        int[][] copy = new int[8][8];
+        for (int r = 0; r < 8; r++) {
+            System.arraycopy(src[r], 0, copy[r], 0, 8);
+        }
+        return copy;
     }
 
     private boolean detectBottomIsWhite(int[][] occ) {
@@ -709,13 +886,17 @@ public class FloatingBotService extends Service {
         saveTemplatesToPrefs();
     }
 
+    /**
+     * Extracts a 20x20 centroid-centered normalized binary silhouette using both
+     * interior piece brightness/darkness and outline contrast pixels.
+     */
     private int[] extractPieceSilhouette(
             Bitmap bmp, float boardLeft, float boardTop, float cellSize, int r, int c, int color) {
-        final int scanDim = 20;
+        final int scanDim = 24;
         int[][] raw = new int[scanDim][scanDim];
-        float x0 = boardLeft + (c + 0.12f) * cellSize;
-        float y0 = boardTop + (r + 0.12f) * cellSize;
-        float span = cellSize * 0.76f;
+        float x0 = boardLeft + (c + 0.10f) * cellSize;
+        float y0 = boardTop + (r + 0.10f) * cellSize;
+        float span = cellSize * 0.80f;
 
         int sumX = 0, sumY = 0, count = 0;
         for (int sy = 0; sy < scanDim; sy++) {
@@ -723,7 +904,9 @@ public class FloatingBotService extends Service {
             for (int sx = 0; sx < scanDim; sx++) {
                 int px = clampX((int) (x0 + (sx + 0.5f) * span / scanDim));
                 int col = bmp.getPixel(px, py);
-                boolean hit = (color > 0) ? isWhitePiecePixel(col) : isBlackPiecePixel(col);
+                boolean hit = (color > 0)
+                        ? (isWhitePiecePixel(col) || isBlackPiecePixel(col))
+                        : (isBlackPiecePixel(col) || isWhiteOutlinePixel(col));
                 if (hit) {
                     raw[sy][sx] = 1;
                     sumX += sx;
@@ -786,20 +969,20 @@ public class FloatingBotService extends Service {
             int[] tpl = (id > 0) ? whiteTemplates[type] : blackTemplates[type];
             StringBuilder sb = new StringBuilder(TEMPLATE_SIZE);
             for (int bit : tpl) sb.append(bit == 1 ? '1' : '0');
-            editor.putString("tpl_" + id, sb.toString());
+            editor.putString("tpl20_" + id, sb.toString());
         }
-        editor.putBoolean("learned", true);
+        editor.putBoolean("learned_v2", true);
         editor.apply();
     }
 
     private void loadTemplatesFromPrefs() {
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        if (!prefs.getBoolean("learned", false)) {
+        if (!prefs.getBoolean("learned_v2", false)) {
             templatesLearned = false;
             return;
         }
         for (int id : PIECE_IDS) {
-            String s = prefs.getString("tpl_" + id, null);
+            String s = prefs.getString("tpl20_" + id, null);
             if (s == null || s.length() != TEMPLATE_SIZE) {
                 templatesLearned = false;
                 return;
@@ -815,6 +998,13 @@ public class FloatingBotService extends Service {
 
     private boolean isWhitePiecePixel(int col) {
         return Color.red(col) > 185 && Color.green(col) > 175 && Color.blue(col) > 155;
+    }
+
+    private boolean isWhiteOutlinePixel(int col) {
+        int r = Color.red(col);
+        int g = Color.green(col);
+        int b = Color.blue(col);
+        return r > 210 && g > 210 && b > 210 && Math.abs(r - b) <= 18;
     }
 
     private boolean isBlackPiecePixel(int col) {
@@ -845,6 +1035,7 @@ public class FloatingBotService extends Service {
         super.onDestroy();
         isBotRunning = false;
         handler.removeCallbacks(botRunnable);
+        botExecutor.shutdownNow();
         if (floatView != null && windowManager != null) windowManager.removeView(floatView);
         if (virtualDisplay != null) virtualDisplay.release();
         if (imageReader != null) imageReader.close();

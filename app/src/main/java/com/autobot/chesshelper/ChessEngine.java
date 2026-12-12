@@ -1,352 +1,642 @@
 package com.autobot.chesshelper;
 
-import java.util.ArrayList;
+import com.github.bhlangonijr.chesslib.Board;
+import com.github.bhlangonijr.chesslib.File;
+import com.github.bhlangonijr.chesslib.Piece;
+import com.github.bhlangonijr.chesslib.PieceType;
+import com.github.bhlangonijr.chesslib.Rank;
+import com.github.bhlangonijr.chesslib.Side;
+import com.github.bhlangonijr.chesslib.Square;
+import com.github.bhlangonijr.chesslib.move.Move;
+import com.github.bhlangonijr.chesslib.move.MoveGenerator;
+
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 
+/**
+ * Authoritative chess engine backed by chesslib.Board for 100% legal move generation
+ * and Iterative-Deepening Depth-4 Alpha-Beta + Quiescence Search.
+ */
 public class ChessEngine {
-    // 0=Empty, +1..+6=White (P,N,B,R,Q,K), -1..-6=Black (p,n,b,r,q,k)
-    private int[][] board = new int[8][8];
-    private static final int[] PIECE_VALUES = {0, 100, 320, 330, 500, 900, 20000};
+    private static final int MAX_SEARCH_DEPTH = 4;
+    private static final int MAX_QUIESCENCE_DEPTH = 4;
+    private static final long SEARCH_TIME_BUDGET_MS = 900L;
+    private static final int INF = 1_000_000;
+    private static final int MATE_SCORE = 200_000;
+
+    // Indexed by PieceType.ordinal(): PAWN=0, KNIGHT=1, BISHOP=2, ROOK=3, QUEEN=4, KING=5, NONE=6
+    private static final int[] PIECE_VALUES = {100, 320, 330, 500, 900, 20000, 0};
 
     private static final int[][] PAWN_PST = {
-            {0,  0,  0,  0,  0,  0,  0,  0},
-            {50, 50, 50, 50, 50, 50, 50, 50},
-            {10, 10, 20, 30, 30, 20, 10, 10},
-            {5,  5, 10, 27, 27, 10,  5,  5},
-            {0,  0,  0, 24, 24,  0,  0,  0},
-            {5, -5,-10,  0,  0,-10, -5,  5},
-            {5, 10, 10,-22,-22, 10, 10,  5},
-            {0,  0,  0,  0,  0,  0,  0,  0}
+            {0,   0,   0,   0,   0,   0,   0,   0},
+            {50,  50,  50,  50,  50,  50,  50,  50},
+            {10,  10,  20,  32,  32,  20,  10,  10},
+            {5,   5,   10,  28,  28,  10,  5,   5},
+            {0,   0,   0,   24,  24,  0,   0,   0},
+            {5,  -5,  -10,  0,   0,  -10, -5,  5},
+            {5,   10,  10, -22, -22, 10,  10,  5},
+            {0,   0,   0,   0,   0,   0,   0,   0}
     };
 
     private static final int[][] KNIGHT_PST = {
-            {-50,-40,-30,-30,-30,-30,-40,-50},
-            {-40,-20,  0,  0,  0,  0,-20,-40},
-            {-30,  0, 10, 15, 15, 10,  0,-30},
-            {-30,  5, 15, 20, 20, 15,  5,-30},
-            {-30,  0, 15, 20, 20, 15,  0,-30},
-            {-30,  5, 10, 15, 15, 10,  5,-30},
-            {-40,-20,  0,  5,  5,  0,-20,-40},
-            {-50,-40,-30,-30,-30,-30,-40,-50}
+            {-50, -40, -30, -30, -30, -30, -40, -50},
+            {-40, -20,  0,   0,   0,   0, -20, -40},
+            {-30,  0,   12,  16,  16,  12,  0, -30},
+            {-30,  5,   16,  22,  22,  16,  5, -30},
+            {-30,  0,   16,  22,  22,  16,  0, -30},
+            {-30,  5,   12,  16,  16,  12,  5, -30},
+            {-40, -20,  0,   5,   5,   0, -20, -40},
+            {-50, -40, -30, -30, -30, -30, -40, -50}
     };
 
     private static final int[][] BISHOP_PST = {
-            {-20,-10,-10,-10,-10,-10,-10,-20},
-            {-10,  0,  0,  0,  0,  0,  0,-10},
-            {-10,  0,  5, 10, 10,  5,  0,-10},
-            {-10,  5,  5, 10, 10,  5,  5,-10},
-            {-10,  0, 10, 10, 10, 10,  0,-10},
-            {-10, 10, 10, 10, 10, 10, 10,-10},
-            {-10,  5,  0,  0,  0,  0,  5,-10},
-            {-20,-10,-10,-10,-10,-10,-10,-20}
+            {-20, -10, -10, -10, -10, -10, -10, -20},
+            {-10,  0,   0,   0,   0,   0,   0, -10},
+            {-10,  0,   8,   12,  12,  8,   0, -10},
+            {-10,  6,   6,   12,  12,  6,   6, -10},
+            {-10,  0,   12,  12,  12,  12,  0, -10},
+            {-10,  10,  10,  10,  10,  10,  10, -10},
+            {-10,  6,   0,   0,   0,   0,   6, -10},
+            {-20, -10, -10, -10, -10, -10, -10, -20}
     };
+
+    private static final int[][] ROOK_PST = {
+            {0,   0,   0,   0,   0,   0,   0,   0},
+            {6,   12,  12,  12,  12,  12,  12,  6},
+            {-5,  0,   0,   0,   0,   0,   0,  -5},
+            {-5,  0,   0,   0,   0,   0,   0,  -5},
+            {-5,  0,   0,   0,   0,   0,   0,  -5},
+            {-5,  0,   0,   0,   0,   0,   0,  -5},
+            {-5,  0,   0,   0,   0,   0,   0,  -5},
+            {0,   0,   0,   6,   6,   0,   0,   0}
+    };
+
+    private static final int[][] QUEEN_PST = {
+            {-20, -10, -10, -5, -5, -10, -10, -20},
+            {-10,  0,   0,   0,  0,  0,   0,  -10},
+            {-10,  0,   6,   6,  6,  6,   0,  -10},
+            {-5,   0,   6,   6,  6,  6,   0,  -5},
+            {0,    0,   6,   6,  6,  6,   0,  -5},
+            {-10,  5,   6,   6,  6,  6,   0,  -10},
+            {-10,  0,   5,   0,  0,  0,   0,  -10},
+            {-20, -10, -10, -5, -5, -10, -10, -20}
+    };
+
+    private static final int[][] KING_MID_PST = {
+            {-30, -40, -40, -50, -50, -40, -40, -30},
+            {-30, -40, -40, -50, -50, -40, -40, -30},
+            {-30, -40, -40, -50, -50, -40, -40, -30},
+            {-30, -40, -40, -50, -50, -40, -40, -30},
+            {-20, -30, -30, -40, -40, -30, -30, -20},
+            {-10, -20, -20, -20, -20, -20, -20, -10},
+            {20,   20,  0,   0,   0,   0,   20,  20},
+            {20,   30,  10,  0,   0,   10,  30,  20}
+    };
+
+    private Board board;
+    private long searchDeadlineMs;
+    private boolean searchAborted;
 
     public ChessEngine() {
         resetBoard();
     }
 
     public void resetBoard() {
-        board = new int[][]{
-                {-4, -2, -3, -5, -6, -3, -2, -4},
-                {-1, -1, -1, -1, -1, -1, -1, -1},
-                {0, 0, 0, 0, 0, 0, 0, 0},
-                {0, 0, 0, 0, 0, 0, 0, 0},
-                {0, 0, 0, 0, 0, 0, 0, 0},
-                {0, 0, 0, 0, 0, 0, 0, 0},
-                {1, 1, 1, 1, 1, 1, 1, 1},
-                {4, 2, 3, 5, 6, 3, 2, 4}
-        };
-    }
-
-    public void setBoard(int[][] newBoard) {
-        for (int r = 0; r < 8; r++) {
-            System.arraycopy(newBoard[r], 0, board[r], 0, 8);
-        }
-    }
-
-    public void setBoardFromScreen(int[][] detectedBoard) {
-        setBoard(detectedBoard);
+        board = new Board();
+        board.setEnableEvents(false);
     }
 
     public int[][] getBoardCopy() {
-        int[][] copy = new int[8][8];
-        for (int r = 0; r < 8; r++) {
-            System.arraycopy(board[r], 0, copy[r], 0, 8);
-        }
-        return copy;
-    }
-
-    public void applyMove(int fr, int fc, int tr, int tc) {
-        int p = board[fr][fc];
-        board[tr][tc] = p;
-        board[fr][fc] = 0;
-        if (p == 1 && tr == 0) board[tr][tc] = 5;
-        if (p == -1 && tr == 7) board[tr][tc] = -5;
-        // Castling rook movement
-        if (Math.abs(p) == 6 && Math.abs(tc - fc) == 2) {
-            if (tc == 6) {
-                board[tr][5] = board[tr][7];
-                board[tr][7] = 0;
-            } else if (tc == 2) {
-                board[tr][3] = board[tr][0];
-                board[tr][0] = 0;
-            }
-        }
-    }
-
-    public int[] getBestMove(boolean forWhite, int depth) {
-        List<int[]> moves = generateLegalMoves(forWhite);
-        if (moves.isEmpty()) return null;
-        sortMoves(moves);
-
-        int[] bestMove = moves.get(0);
-        int bestScore = forWhite ? Integer.MIN_VALUE : Integer.MAX_VALUE;
-        for (int[] m : moves) {
-            int[][] saved = getBoardCopy();
-            applyMove(m[0], m[1], m[2], m[3]);
-            int score = alphaBeta(depth - 1, Integer.MIN_VALUE + 1, Integer.MAX_VALUE - 1, !forWhite);
-            setBoard(saved);
-            if ((forWhite && score > bestScore) || (!forWhite && score < bestScore)) {
-                bestScore = score;
-                bestMove = m;
-            }
-        }
-        return bestMove;
-    }
-
-    public void syncWithOccupancy(int[][] occ, boolean expectedMoveWasWhite) {
-        int fromR = -1, fromC = -1, toR = -1, toC = -1;
+        int[][] out = new int[8][8];
         for (int r = 0; r < 8; r++) {
             for (int c = 0; c < 8; c++) {
-                boolean wasTargetColor = expectedMoveWasWhite ? (board[r][c] > 0) : (board[r][c] < 0);
-                int targetSign = expectedMoveWasWhite ? 1 : -1;
-                if (wasTargetColor && occ[r][c] == 0) {
-                    fromR = r;
-                    fromC = c;
-                } else if (!wasTargetColor && occ[r][c] == targetSign) {
-                    toR = r;
-                    toC = c;
-                }
+                out[r][c] = pieceToInt(board.getPiece(toSquare(r, c)));
             }
         }
-        if (fromR != -1 && toR != -1) {
-            applyMove(fromR, fromC, toR, toC);
+        return out;
+    }
+
+    public boolean matchesOccupancy(int[][] occEngine) {
+        for (int r = 0; r < 8; r++) {
+            for (int c = 0; c < 8; c++) {
+                int p = pieceToInt(board.getPiece(toSquare(r, c)));
+                int sign = Integer.compare(p, 0);
+                if (sign != occEngine[r][c]) return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Hybrid move sync: finds the legal chesslib move whose resulting occupancy matches
+     * the observed 8x8 color occupancy on screen (including castling, en passant, promotions).
+     */
+    public boolean syncWithOpponentMove(int[][] occEngine, boolean opponentIsWhite) {
+        if (matchesOccupancy(occEngine)) {
+            return true;
+        }
+        Side expectedSide = opponentIsWhite ? Side.WHITE : Side.BLACK;
+        if (board.getSideToMove() != expectedSide) {
+            board.setSideToMove(expectedSide);
+        }
+
+        List<Move> legalMoves;
+        try {
+            legalMoves = board.legalMoves();
+        } catch (Exception e) {
+            return false;
+        }
+
+        Move bestMatch = null;
+        int bestMismatch = Integer.MAX_VALUE;
+        for (Move m : legalMoves) {
+            board.doMove(m, false);
+            int mismatch = countOccupancyMismatch(occEngine);
+            board.undoMove();
+            if (mismatch < bestMismatch) {
+                bestMismatch = mismatch;
+                bestMatch = m;
+            } else if (mismatch == bestMismatch && bestMatch != null
+                    && isQueenPromo(m) && !isQueenPromo(bestMatch)) {
+                bestMatch = m;
+            }
+            if (bestMismatch == 0 && (m.getPromotion() == Piece.NONE || isQueenPromo(m))) {
+                break;
+            }
+        }
+
+        if (bestMatch != null && bestMismatch <= 1) {
+            board.doMove(bestMatch, false);
+            return true;
+        }
+        return false;
+    }
+
+    public boolean setBoardFromDetectedPieces(int[][] detectedPieces, boolean sideToMoveIsWhite) {
+        int[][] fixed = new int[8][8];
+        boolean hasWhiteKing = false;
+        boolean hasBlackKing = false;
+        for (int r = 0; r < 8; r++) {
+            for (int c = 0; c < 8; c++) {
+                fixed[r][c] = detectedPieces[r][c];
+                if (fixed[r][c] == 6) hasWhiteKing = true;
+                if (fixed[r][c] == -6) hasBlackKing = true;
+            }
+        }
+        // Preserve kings from previous board if template recognition missed a king
+        if (!hasWhiteKing) {
+            Square wk = board.getKingSquare(Side.WHITE);
+            if (wk != null && wk != Square.NONE) {
+                fixed[7 - wk.getRank().ordinal()][wk.getFile().ordinal()] = 6;
+                hasWhiteKing = true;
+            }
+        }
+        if (!hasBlackKing) {
+            Square bk = board.getKingSquare(Side.BLACK);
+            if (bk != null && bk != Square.NONE) {
+                fixed[7 - bk.getRank().ordinal()][bk.getFile().ordinal()] = -6;
+                hasBlackKing = true;
+            }
+        }
+        if (!hasWhiteKing || !hasBlackKing) {
+            return false;
+        }
+
+        String fen = buildFen(fixed, sideToMoveIsWhite);
+        try {
+            Board rebuilt = new Board();
+            rebuilt.setEnableEvents(false);
+            rebuilt.loadFromFen(fen);
+            board = rebuilt;
+            return true;
+        } catch (Exception e) {
+            return false;
         }
     }
 
-    private int alphaBeta(int depth, int alpha, int beta, boolean isWhite) {
-        if (depth == 0) return evaluateBoard();
-        List<int[]> moves = generateLegalMoves(isWhite);
-        if (moves.isEmpty()) {
-            if (isKingInCheck(isWhite)) return isWhite ? (-18000 - depth) : (18000 + depth);
-            return 0; // Stalemate
+    public boolean applyMove(int fr, int fc, int tr, int tc) {
+        Square from = toSquare(fr, fc);
+        Square to = toSquare(tr, tc);
+        try {
+            List<Move> legalMoves = board.legalMoves();
+            Move chosen = null;
+            for (Move m : legalMoves) {
+                if (m.getFrom() == from && m.getTo() == to) {
+                    if (m.getPromotion() == Piece.NONE || isQueenPromo(m)) {
+                        chosen = m;
+                        break;
+                    }
+                    if (chosen == null) chosen = m;
+                }
+            }
+            if (chosen != null) {
+                return board.doMove(chosen, false);
+            }
+        } catch (Exception ignored) {
         }
-        sortMoves(moves);
+        return false;
+    }
 
-        if (isWhite) {
-            int maxEval = Integer.MIN_VALUE;
-            for (int[] m : moves) {
-                int[][] saved = getBoardCopy();
-                applyMove(m[0], m[1], m[2], m[3]);
-                int eval = alphaBeta(depth - 1, alpha, beta, false);
-                setBoard(saved);
-                maxEval = Math.max(maxEval, eval);
-                alpha = Math.max(alpha, eval);
+    public void undoLastMove() {
+        try {
+            if (!board.getBackup().isEmpty()) {
+                board.undoMove();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    public int[] getBestMove(boolean forWhite) {
+        return getBestMove(forWhite, null);
+    }
+
+    public int[] getBestMove(boolean forWhite, int[] excludedMove) {
+        Side side = forWhite ? Side.WHITE : Side.BLACK;
+        if (board.getSideToMove() != side) {
+            board.setSideToMove(side);
+        }
+
+        List<Move> legalMoves;
+        try {
+            legalMoves = board.legalMoves();
+        } catch (Exception e) {
+            return null;
+        }
+        if (legalMoves == null || legalMoves.isEmpty()) {
+            return null;
+        }
+
+        Board searchBoard = board.clone();
+        searchBoard.setEnableEvents(false);
+
+        orderMoves(searchBoard, legalMoves);
+
+        Move fallbackLegal = pickFirstNonExcluded(legalMoves, excludedMove);
+        Move bestCompletedMove = fallbackLegal;
+
+        searchDeadlineMs = System.currentTimeMillis() + SEARCH_TIME_BUDGET_MS;
+        searchAborted = false;
+
+        for (int depth = 1; depth <= MAX_SEARCH_DEPTH; depth++) {
+            Move depthBestMove = null;
+            int bestScore = forWhite ? -INF : INF;
+            int alpha = -INF;
+            int beta = INF;
+
+            for (Move m : legalMoves) {
+                if (isExcludedMove(m, excludedMove) && legalMoves.size() > 1) {
+                    continue;
+                }
+                if (depth >= 3 && System.currentTimeMillis() >= searchDeadlineMs) {
+                    searchAborted = true;
+                    break;
+                }
+
+                searchBoard.doMove(m, false);
+                int score = alphaBeta(searchBoard, depth - 1, alpha, beta, !forWhite, 1);
+                searchBoard.undoMove();
+
+                if (searchAborted) {
+                    break;
+                }
+
+                if (forWhite) {
+                    if (score > bestScore) {
+                        bestScore = score;
+                        depthBestMove = m;
+                    }
+                    if (score > alpha) alpha = score;
+                } else {
+                    if (score < bestScore) {
+                        bestScore = score;
+                        depthBestMove = m;
+                    }
+                    if (score < beta) beta = score;
+                }
+            }
+
+            if (searchAborted) {
+                break;
+            }
+            if (depthBestMove != null) {
+                bestCompletedMove = depthBestMove;
+                // Move PV best move to front for next iteration
+                legalMoves.remove(bestCompletedMove);
+                legalMoves.add(0, bestCompletedMove);
+            }
+        }
+
+        if (bestCompletedMove == null || !legalMoves.contains(bestCompletedMove)) {
+            bestCompletedMove = fallbackLegal;
+        }
+        if (bestCompletedMove == null) {
+            return null;
+        }
+
+        return new int[]{
+                7 - bestCompletedMove.getFrom().getRank().ordinal(),
+                bestCompletedMove.getFrom().getFile().ordinal(),
+                7 - bestCompletedMove.getTo().getRank().ordinal(),
+                bestCompletedMove.getTo().getFile().ordinal()
+        };
+    }
+
+    private int alphaBeta(Board b, int depth, int alpha, int beta, boolean maximizingWhite, int ply) {
+        if ((ply & 1) == 0 && System.currentTimeMillis() >= searchDeadlineMs && depth >= 1) {
+            searchAborted = true;
+            return 0;
+        }
+
+        if (b.isMated()) {
+            return maximizingWhite ? (-MATE_SCORE + ply) : (MATE_SCORE - ply);
+        }
+        if (b.isStaleMate() || b.isInsufficientMaterial() || b.isRepetition(3)) {
+            return 0;
+        }
+        if (depth <= 0) {
+            return quiescence(b, alpha, beta, maximizingWhite, MAX_QUIESCENCE_DEPTH);
+        }
+
+        List<Move> moves = b.legalMoves();
+        if (moves.isEmpty()) {
+            return b.isKingAttacked()
+                    ? (maximizingWhite ? (-MATE_SCORE + ply) : (MATE_SCORE - ply))
+                    : 0;
+        }
+        orderMoves(b, moves);
+
+        if (maximizingWhite) {
+            int maxEval = -INF;
+            for (Move m : moves) {
+                b.doMove(m, false);
+                int eval = alphaBeta(b, depth - 1, alpha, beta, false, ply + 1);
+                b.undoMove();
+                if (searchAborted) return 0;
+                if (eval > maxEval) maxEval = eval;
+                if (eval > alpha) alpha = eval;
                 if (beta <= alpha) break;
             }
             return maxEval;
         } else {
-            int minEval = Integer.MAX_VALUE;
-            for (int[] m : moves) {
-                int[][] saved = getBoardCopy();
-                applyMove(m[0], m[1], m[2], m[3]);
-                int eval = alphaBeta(depth - 1, alpha, beta, true);
-                setBoard(saved);
-                minEval = Math.min(minEval, eval);
-                beta = Math.min(beta, eval);
+            int minEval = INF;
+            for (Move m : moves) {
+                b.doMove(m, false);
+                int eval = alphaBeta(b, depth - 1, alpha, beta, true, ply + 1);
+                b.undoMove();
+                if (searchAborted) return 0;
+                if (eval < minEval) minEval = eval;
+                if (eval < beta) beta = eval;
                 if (beta <= alpha) break;
             }
             return minEval;
         }
     }
 
-    private void sortMoves(List<int[]> moves) {
-        Collections.sort(moves, new Comparator<int[]>() {
+    private int quiescence(Board b, int alpha, int beta, boolean maximizingWhite, int qDepth) {
+        int standPat = evaluate(b);
+        if (qDepth <= 0) return standPat;
+
+        if (maximizingWhite) {
+            if (standPat >= beta) return beta;
+            if (standPat > alpha) alpha = standPat;
+        } else {
+            if (standPat <= alpha) return alpha;
+            if (standPat < beta) beta = standPat;
+        }
+
+        List<Move> captures = MoveGenerator.generatePseudoLegalCaptures(b);
+        if (captures.isEmpty()) return standPat;
+        orderMoves(b, captures);
+
+        for (Move m : captures) {
+            if (!b.isMoveLegal(m, true)) continue;
+            b.doMove(m, false);
+            int score = quiescence(b, alpha, beta, !maximizingWhite, qDepth - 1);
+            b.undoMove();
+
+            if (maximizingWhite) {
+                if (score >= beta) return beta;
+                if (score > alpha) alpha = score;
+            } else {
+                if (score <= alpha) return alpha;
+                if (score < beta) beta = score;
+            }
+        }
+        return maximizingWhite ? alpha : beta;
+    }
+
+    private void orderMoves(final Board b, List<Move> moves) {
+        Collections.sort(moves, new Comparator<Move>() {
             @Override
-            public int compare(int[] a, int[] b) {
-                int capA = Math.abs(board[a[2]][a[3]]);
-                int capB = Math.abs(board[b[2]][b[3]]);
-                int scoreA = capA > 0 ? PIECE_VALUES[capA] * 10 - PIECE_VALUES[Math.abs(board[a[0]][a[1]])] : 0;
-                int scoreB = capB > 0 ? PIECE_VALUES[capB] * 10 - PIECE_VALUES[Math.abs(board[b[0]][b[1]])] : 0;
-                return Integer.compare(scoreB, scoreA);
+            public int compare(Move m1, Move m2) {
+                return Integer.compare(scoreMoveForOrdering(b, m2), scoreMoveForOrdering(b, m1));
             }
         });
     }
 
-    private int evaluateBoard() {
+    private int scoreMoveForOrdering(Board b, Move m) {
         int score = 0;
-        for (int r = 0; r < 8; r++) {
-            for (int c = 0; c < 8; c++) {
-                int p = board[r][c];
-                if (p == 0) continue;
-                int type = Math.abs(p);
-                boolean white = p > 0;
-                int pstRow = white ? r : (7 - r);
-                int val = PIECE_VALUES[type];
-                if (type == 1) val += PAWN_PST[pstRow][c];
-                else if (type == 2) val += KNIGHT_PST[pstRow][c];
-                else if (type == 3) val += BISHOP_PST[pstRow][c];
-                else if (r >= 2 && r <= 5 && c >= 2 && c <= 5) val += 15;
-                if (white) score += val;
-                else score -= val;
-            }
+        Piece captured = b.getPiece(m.getTo());
+        Piece attacker = b.getPiece(m.getFrom());
+        if (captured != Piece.NONE) {
+            score += 10 * PIECE_VALUES[captured.getPieceType().ordinal()]
+                    - PIECE_VALUES[attacker.getPieceType().ordinal()];
+        }
+        if (m.getPromotion() != Piece.NONE) {
+            score += PIECE_VALUES[m.getPromotion().getPieceType().ordinal()];
         }
         return score;
     }
 
-    private List<int[]> generateLegalMoves(boolean isWhite) {
-        List<int[]> pseudo = generatePseudoMoves(isWhite);
-        List<int[]> legal = new ArrayList<>();
-        for (int[] m : pseudo) {
-            int[][] saved = getBoardCopy();
-            applyMove(m[0], m[1], m[2], m[3]);
-            if (!isKingInCheck(isWhite)) {
-                legal.add(m);
-            }
-            setBoard(saved);
-        }
-        return legal;
-    }
+    private int evaluate(Board b) {
+        int score = 0;
+        int whiteBishops = 0;
+        int blackBishops = 0;
 
-    private boolean isKingInCheck(boolean whiteKing) {
-        int target = whiteKing ? 6 : -6;
-        int kr = -1, kc = -1;
-        for (int r = 0; r < 8; r++) {
-            for (int c = 0; c < 8; c++) {
-                if (board[r][c] == target) {
-                    kr = r;
-                    kc = c;
+        Piece[] arr = b.boardToArray();
+        for (int idx = 0; idx < 64; idx++) {
+            Piece p = arr[idx];
+            if (p == Piece.NONE) continue;
+
+            int rankIdx = idx >> 3; // 0 = RANK_1 .. 7 = RANK_8
+            int fileIdx = idx & 7;  // 0 = FILE_A .. 7 = FILE_H
+            boolean isWhite = (p.getPieceSide() == Side.WHITE);
+            int pstRow = isWhite ? (7 - rankIdx) : rankIdx;
+            PieceType type = p.getPieceType();
+
+            int val = PIECE_VALUES[type.ordinal()];
+            switch (type) {
+                case PAWN:
+                    val += PAWN_PST[pstRow][fileIdx];
                     break;
+                case KNIGHT:
+                    val += KNIGHT_PST[pstRow][fileIdx];
+                    break;
+                case BISHOP:
+                    val += BISHOP_PST[pstRow][fileIdx];
+                    if (isWhite) whiteBishops++; else blackBishops++;
+                    break;
+                case ROOK:
+                    val += ROOK_PST[pstRow][fileIdx];
+                    break;
+                case QUEEN:
+                    val += QUEEN_PST[pstRow][fileIdx];
+                    break;
+                case KING:
+                    val += KING_MID_PST[pstRow][fileIdx];
+                    break;
+                default:
+                    break;
+            }
+
+            // Hanging / attacked high-value piece penalty
+            if (type != PieceType.KING) {
+                Square sq = Square.squareAt(idx);
+                Side enemySide = isWhite ? Side.BLACK : Side.WHITE;
+                if (b.squareAttackedBy(sq, enemySide) != 0L) {
+                    Side ownSide = isWhite ? Side.WHITE : Side.BLACK;
+                    boolean defended = b.squareAttackedBy(sq, ownSide) != 0L;
+                    val -= defended ? (PIECE_VALUES[type.ordinal()] / 14)
+                                    : (PIECE_VALUES[type.ordinal()] / 5);
                 }
             }
+
+            if (isWhite) score += val;
+            else score -= val;
         }
-        if (kr == -1) return true;
-        return isSquareAttacked(kr, kc, !whiteKing);
+
+        if (whiteBishops >= 2) score += 30;
+        if (blackBishops >= 2) score -= 30;
+
+        // Mobility / center pressure bonus
+        score += kingShieldScore(b, Side.WHITE) - kingShieldScore(b, Side.BLACK);
+        return score;
     }
 
-    private boolean isSquareAttacked(int r, int c, boolean byWhite) {
-        List<int[]> oppMoves = generatePseudoMovesWithoutCastling(byWhite);
-        for (int[] m : oppMoves) {
-            if (m[2] == r && m[3] == c) return true;
-        }
-        return false;
-    }
+    private int kingShieldScore(Board b, Side side) {
+        Square ks = b.getKingSquare(side);
+        if (ks == null || ks == Square.NONE) return 0;
+        int rank = ks.getRank().ordinal();
+        int file = ks.getFile().ordinal();
+        int shieldRank = (side == Side.WHITE) ? rank + 1 : rank - 1;
+        if (shieldRank < 0 || shieldRank > 7) return 0;
 
-    private List<int[]> generatePseudoMoves(boolean isWhite) {
-        List<int[]> moves = generatePseudoMovesWithoutCastling(isWhite);
-        int row = isWhite ? 7 : 0;
-        int king = isWhite ? 6 : -6;
-        int rook = isWhite ? 4 : -4;
-        if (board[row][4] == king && !isSquareAttacked(row, 4, !isWhite)) {
-            if (board[row][7] == rook && board[row][5] == 0 && board[row][6] == 0
-                    && !isSquareAttacked(row, 5, !isWhite)
-                    && !isSquareAttacked(row, 6, !isWhite)) {
-                moves.add(new int[]{row, 4, row, 6});
+        Piece friendlyPawn = (side == Side.WHITE) ? Piece.WHITE_PAWN : Piece.BLACK_PAWN;
+        int bonus = 0;
+        for (int df = -1; df <= 1; df++) {
+            int f = file + df;
+            if (f >= 0 && f <= 7) {
+                Square sq = Square.encode(Rank.allRanks[shieldRank], File.allFiles[f]);
+                if (b.getPiece(sq) == friendlyPawn) bonus += 12;
             }
-            if (board[row][0] == rook && board[row][1] == 0 && board[row][2] == 0 && board[row][3] == 0
-                    && !isSquareAttacked(row, 3, !isWhite)
-                    && !isSquareAttacked(row, 2, !isWhite)) {
-                moves.add(new int[]{row, 4, row, 2});
-            }
         }
-        return moves;
+        return bonus;
     }
 
-    private List<int[]> generatePseudoMovesWithoutCastling(boolean isWhite) {
-        List<int[]> moves = new ArrayList<>();
+    private int countOccupancyMismatch(int[][] occEngine) {
+        int mismatches = 0;
         for (int r = 0; r < 8; r++) {
             for (int c = 0; c < 8; c++) {
-                int p = board[r][c];
-                if ((isWhite && p <= 0) || (!isWhite && p >= 0)) continue;
-                addPieceMoves(r, c, p, moves);
-            }
-        }
-        return moves;
-    }
-
-    private void addPieceMoves(int r, int c, int p, List<int[]> moves) {
-        int type = Math.abs(p);
-        boolean white = p > 0;
-        if (type == 1) {
-            int dir = white ? -1 : 1;
-            int startRow = white ? 6 : 1;
-            if (inBounds(r + dir, c) && board[r + dir][c] == 0) {
-                moves.add(new int[]{r, c, r + dir, c});
-                if (r == startRow && board[r + 2 * dir][c] == 0) {
-                    moves.add(new int[]{r, c, r + 2 * dir, c});
-                }
-            }
-            for (int dc : new int[]{-1, 1}) {
-                if (inBounds(r + dir, c + dc) && isEnemy(r + dir, c + dc, white)) {
-                    moves.add(new int[]{r, c, r + dir, c + dc});
-                }
-            }
-        } else if (type == 2) {
-            int[][] d = {
-                    {-2, -1}, {-2, 1}, {-1, -2}, {-1, 2},
-                    {1, -2}, {1, 2}, {2, -1}, {2, 1}
-            };
-            for (int[] mv : d) {
-                int nr = r + mv[0], nc = c + mv[1];
-                if (inBounds(nr, nc) && !isFriendly(nr, nc, white)) {
-                    moves.add(new int[]{r, c, nr, nc});
-                }
-            }
-        } else if (type == 6) {
-            for (int dr = -1; dr <= 1; dr++) {
-                for (int dc = -1; dc <= 1; dc++) {
-                    if (dr == 0 && dc == 0) continue;
-                    int nr = r + dr, nc = c + dc;
-                    if (inBounds(nr, nc) && !isFriendly(nr, nc, white)) {
-                        moves.add(new int[]{r, c, nr, nc});
-                    }
-                }
-            }
-        } else {
-            int[][] dirs;
-            if (type == 3) dirs = new int[][]{{-1, -1}, {-1, 1}, {1, -1}, {1, 1}};
-            else if (type == 4) dirs = new int[][]{{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
-            else dirs = new int[][]{
-                    {-1, -1}, {-1, 1}, {1, -1}, {1, 1},
-                    {-1, 0}, {1, 0}, {0, -1}, {0, 1}
-            };
-            for (int[] d : dirs) {
-                int nr = r + d[0], nc = c + d[1];
-                while (inBounds(nr, nc)) {
-                    if (board[nr][nc] == 0) {
-                        moves.add(new int[]{r, c, nr, nc});
-                    } else {
-                        if (isEnemy(nr, nc, white)) moves.add(new int[]{r, c, nr, nc});
-                        break;
-                    }
-                    nr += d[0];
-                    nc += d[1];
+                int p = pieceToInt(board.getPiece(toSquare(r, c)));
+                if (Integer.compare(p, 0) != occEngine[r][c]) {
+                    mismatches++;
                 }
             }
         }
+        return mismatches;
     }
 
-    private boolean inBounds(int r, int c) {
-        return r >= 0 && r < 8 && c >= 0 && c < 8;
+    private boolean isQueenPromo(Move m) {
+        Piece promo = m.getPromotion();
+        return promo == Piece.WHITE_QUEEN || promo == Piece.BLACK_QUEEN;
     }
 
-    private boolean isFriendly(int r, int c, boolean white) {
-        return white ? board[r][c] > 0 : board[r][c] < 0;
+    private boolean isExcludedMove(Move m, int[] excludedMove) {
+        if (excludedMove == null || excludedMove.length < 4) return false;
+        int fr = 7 - m.getFrom().getRank().ordinal();
+        int fc = m.getFrom().getFile().ordinal();
+        int tr = 7 - m.getTo().getRank().ordinal();
+        int tc = m.getTo().getFile().ordinal();
+        return fr == excludedMove[0] && fc == excludedMove[1]
+                && tr == excludedMove[2] && tc == excludedMove[3];
     }
 
-    private boolean isEnemy(int r, int c, boolean white) {
-        return white ? board[r][c] < 0 : board[r][c] > 0;
+    private Move pickFirstNonExcluded(List<Move> moves, int[] excludedMove) {
+        for (Move m : moves) {
+            if (!isExcludedMove(m, excludedMove)) return m;
+        }
+        return moves.isEmpty() ? null : moves.get(0);
+    }
+
+    private static Square toSquare(int r, int c) {
+        return Square.encode(Rank.allRanks[7 - r], File.allFiles[c]);
+    }
+
+    private static int pieceToInt(Piece p) {
+        if (p == null || p == Piece.NONE) return 0;
+        int sign = (p.getPieceSide() == Side.WHITE) ? 1 : -1;
+        switch (p.getPieceType()) {
+            case PAWN: return sign;
+            case KNIGHT: return sign * 2;
+            case BISHOP: return sign * 3;
+            case ROOK: return sign * 4;
+            case QUEEN: return sign * 5;
+            case KING: return sign * 6;
+            default: return 0;
+        }
+    }
+
+    private static String buildFen(int[][] pieces, boolean sideToMoveIsWhite) {
+        StringBuilder sb = new StringBuilder();
+        for (int r = 0; r < 8; r++) {
+            int empty = 0;
+            for (int c = 0; c < 8; c++) {
+                int p = pieces[r][c];
+                if (p == 0) {
+                    empty++;
+                } else {
+                    if (empty > 0) {
+                        sb.append(empty);
+                        empty = 0;
+                    }
+                    sb.append(intToFenChar(p));
+                }
+            }
+            if (empty > 0) sb.append(empty);
+            if (r < 7) sb.append('/');
+        }
+        sb.append(sideToMoveIsWhite ? " w " : " b ");
+
+        StringBuilder castle = new StringBuilder();
+        if (pieces[7][4] == 6) {
+            if (pieces[7][7] == 4) castle.append('K');
+            if (pieces[7][0] == 4) castle.append('Q');
+        }
+        if (pieces[0][4] == -6) {
+            if (pieces[0][7] == -4) castle.append('k');
+            if (pieces[0][0] == -4) castle.append('q');
+        }
+        sb.append(castle.length() == 0 ? "-" : castle.toString());
+        sb.append(" - 0 1");
+        return sb.toString();
+    }
+
+    private static char intToFenChar(int p) {
+        switch (p) {
+            case 1: return 'P';
+            case 2: return 'N';
+            case 3: return 'B';
+            case 4: return 'R';
+            case 5: return 'Q';
+            case 6: return 'K';
+            case -1: return 'p';
+            case -2: return 'n';
+            case -3: return 'b';
+            case -4: return 'r';
+            case -5: return 'q';
+            case -6: return 'k';
+            default: return '1';
+        }
     }
 }
