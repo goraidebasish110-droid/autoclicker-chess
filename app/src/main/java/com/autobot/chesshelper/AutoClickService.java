@@ -47,11 +47,15 @@ public class AutoClickService extends AccessibilityService {
     }
 
     public static void tap(float x, float y) {
+        tapHold(x, y, 120);
+    }
+
+    public static void tapHold(float x, float y, long durationMs) {
         if (instance == null || x < 0 || y < 0) return;
         Path path = new Path();
         path.moveTo(x, y);
         GestureDescription.StrokeDescription stroke =
-                new GestureDescription.StrokeDescription(path, 0, 100);
+                new GestureDescription.StrokeDescription(path, 0, durationMs);
         GestureDescription.Builder builder = new GestureDescription.Builder();
         builder.addStroke(stroke);
         instance.dispatchGesture(builder.build(), null, null);
@@ -63,7 +67,7 @@ public class AutoClickService extends AccessibilityService {
         path.moveTo(x1, y1);
         path.lineTo(x2, y2);
         GestureDescription.StrokeDescription stroke =
-                new GestureDescription.StrokeDescription(path, 0, 280);
+                new GestureDescription.StrokeDescription(path, 0, 320);
         GestureDescription.Builder builder = new GestureDescription.Builder();
         builder.addStroke(stroke);
         instance.dispatchGesture(builder.build(), null, null);

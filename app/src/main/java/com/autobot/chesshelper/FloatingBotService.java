@@ -9,7 +9,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
@@ -23,18 +25,22 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.util.DisplayMetrics;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import com.github.bhlangonijr.chesslib.Board;
 import com.github.bhlangonijr.chesslib.move.Move;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -44,12 +50,16 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class FloatingBotService extends Service {
+    private static final String TAG = "ChessAutoBot";
     private static final String CHANNEL_ID = "ChessBotChannel";
     private static final String PREFS_NAME = "ChessBotTemplates";
+    private static final String CALIB_PREFS = "ChessBotCalib";
+
     private static final long AD_CHECK_INTERVAL_MS = 120000L; // 2 minutes
     private static final long LOOP_INTERVAL_MS = 1200L;
     private static final long SYNC_TIMEOUT_MS = 3000L;
     private static final long REDIRECT_RECOVERY_COOLDOWN_MS = 4000L;
+    private static final long CAL_DOTS_DURATION_MS = 5000L;
 
     private static final int TEMPLATE_DIM = 20;
     private static final int TEMPLATE_SIZE = TEMPLATE_DIM * TEMPLATE_DIM;
@@ -68,9 +78,13 @@ public class FloatingBotService extends Service {
 
     private WindowManager windowManager;
     private View floatView;
+    private DotOverlayView dotOverlayView;
     private Button btnToggle;
     private Button btnSideToggle;
+    private Button btnCalToggle;
+    private LinearLayout layoutCalControls;
     private TextView tvState;
+    private TextView tvCalInfo;
 
     private MediaProjection mediaProjection;
     private VirtualDisplay virtualDisplay;
@@ -89,6 +103,12 @@ public class FloatingBotService extends Service {
     private boolean bottomIsWhite = true;
     private boolean gameInitialized = false;
     private boolean templatesLearned = false;
+    private boolean hasAutoCalibrated = false;
+
+    // Calibrated 8x8 base bounds + saved user adjustments
+    private float calBaseLeft, calBaseTop, calBaseWidth, calBaseHeight;
+    private float yOffsetPx = 0f;
+    private float sizeAdjustPx = 0f;
 
     private long lastAdCloseCheckTime = 0L;
     private long ourMoveTimestamp = 0L;
@@ -110,6 +130,13 @@ public class FloatingBotService extends Service {
     private final ExecutorService botExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService ponderExecutor = Executors.newSingleThreadExecutor();
     private final ChessEngine chessEngine = new ChessEngine();
+
+    private final Runnable hideDotsRunnable = new Runnable() {
+        @Override
+        public void run() {
+            removeDotOverlay();
+        }
+    };
 
     @Override
     public void onCreate() {
@@ -138,8 +165,15 @@ public class FloatingBotService extends Service {
         screenH = metrics.heightPixels;
         screenDpi = metrics.densityDpi;
 
+        calBaseWidth = screenW * 0.944f;
+        calBaseHeight = calBaseWidth;
+        calBaseLeft = (screenW - calBaseWidth) / 2f;
+        calBaseTop = (screenH - calBaseHeight) / 2f;
+
+        loadCalibFromPrefs();
         loadTemplatesFromPrefs();
         setupFloatingOverlay();
+
         final Context appCtx = getApplicationContext();
         botExecutor.execute(new Runnable() {
             @Override
@@ -174,15 +208,24 @@ public class FloatingBotService extends Service {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                 PixelFormat.TRANSLUCENT);
         params.gravity = Gravity.TOP | Gravity.START;
-        params.x = 40;
-        params.y = 180;
+        params.x = 30;
+        params.y = 140;
         windowManager.addView(floatView, params);
 
         btnToggle = floatView.findViewById(R.id.btn_toggle_bot);
         btnSideToggle = floatView.findViewById(R.id.btn_side_toggle);
+        btnCalToggle = floatView.findViewById(R.id.btn_cal_toggle);
+        layoutCalControls = floatView.findViewById(R.id.layout_cal_controls);
         tvState = floatView.findViewById(R.id.tv_float_state);
+        tvCalInfo = floatView.findViewById(R.id.tv_cal_info);
         Button btnClose = floatView.findViewById(R.id.btn_close_float);
+        Button btnCalUp = floatView.findViewById(R.id.btn_cal_up);
+        Button btnCalDown = floatView.findViewById(R.id.btn_cal_down);
+        Button btnCalShrink = floatView.findViewById(R.id.btn_cal_shrink);
+        Button btnCalGrow = floatView.findViewById(R.id.btn_cal_grow);
+
         updateSideButtonUI();
+        updateCalInfoText();
         setStateText(" IDLE ");
 
         btnToggle.setOnClickListener(new View.OnClickListener() {
@@ -222,6 +265,79 @@ public class FloatingBotService extends Service {
             }
         });
 
+        btnCalToggle.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                boolean show = (layoutCalControls.getVisibility() != View.VISIBLE);
+                layoutCalControls.setVisibility(show ? View.VISIBLE : View.GONE);
+                btnCalToggle.setBackgroundColor(Color.parseColor(show ? "#00897B" : "#546E7A"));
+                if (show) {
+                    botExecutor.execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            Bitmap bmp = captureScreenBitmap();
+                            if (bmp != null) {
+                                if (isChessBoardVisible(bmp)) {
+                                    calibrateBoardFromBitmap(bmp);
+                                }
+                                bmp.recycle();
+                            }
+                            handler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    updateCalInfoText();
+                                    showCalibrationDotsFor5Seconds();
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    handler.removeCallbacks(hideDotsRunnable);
+                    removeDotOverlay();
+                }
+            }
+        });
+
+        btnCalUp.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                yOffsetPx -= 5f;
+                saveCalibToPrefs();
+                updateCalInfoText();
+                showCalibrationDotsFor5Seconds();
+            }
+        });
+
+        btnCalDown.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                yOffsetPx += 5f;
+                saveCalibToPrefs();
+                updateCalInfoText();
+                showCalibrationDotsFor5Seconds();
+            }
+        });
+
+        btnCalShrink.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                sizeAdjustPx -= 4f;
+                saveCalibToPrefs();
+                updateCalInfoText();
+                showCalibrationDotsFor5Seconds();
+            }
+        });
+
+        btnCalGrow.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                sizeAdjustPx += 4f;
+                saveCalibToPrefs();
+                updateCalInfoText();
+                showCalibrationDotsFor5Seconds();
+            }
+        });
+
         btnClose.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -251,6 +367,49 @@ public class FloatingBotService extends Service {
                 return false;
             }
         });
+    }
+
+    private void showCalibrationDotsFor5Seconds() {
+        if (windowManager == null) return;
+        float[] g = getEffectiveBoardGrid();
+        Log.i(TAG, String.format(Locale.US,
+                "Calibrated grid: left=%.1f top=%.1f cellW=%.1f cellH=%.1f yOff=%.0f szAdj=%.0f",
+                g[0], g[1], g[2], g[3], yOffsetPx, sizeAdjustPx));
+
+        if (dotOverlayView == null) {
+            dotOverlayView = new DotOverlayView(this);
+            int layoutFlag = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                    ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                    : WindowManager.LayoutParams.TYPE_PHONE;
+            WindowManager.LayoutParams dotParams = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    layoutFlag,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT);
+            windowManager.addView(dotOverlayView, dotParams);
+        }
+        dotOverlayView.setGrid(g[0], g[1], g[2], g[3]);
+        handler.removeCallbacks(hideDotsRunnable);
+        handler.postDelayed(hideDotsRunnable, CAL_DOTS_DURATION_MS);
+    }
+
+    private void removeDotOverlay() {
+        if (dotOverlayView != null && windowManager != null) {
+            try {
+                windowManager.removeView(dotOverlayView);
+            } catch (Exception ignored) {
+            }
+            dotOverlayView = null;
+        }
+    }
+
+    private void updateCalInfoText() {
+        if (tvCalInfo != null) {
+            tvCalInfo.setText(String.format(Locale.US, " y:%.0f s:%.0f ", yOffsetPx, sizeAdjustPx));
+        }
     }
 
     private String getEngineTag() {
@@ -399,6 +558,9 @@ public class FloatingBotService extends Service {
         if (isChessBoardVisible(bmp)) {
             inAdMode = false;
             recordChessPackageName();
+            if (!hasAutoCalibrated) {
+                calibrateBoardFromBitmap(bmp);
+            }
             playBestChessMove(bmp);
             bmp.recycle();
             return;
@@ -503,21 +665,170 @@ public class FloatingBotService extends Service {
         return alternations >= 4;
     }
 
+    /**
+     * Scans the middle 4 columns vertically between screenH * 0.22f and screenH * 0.78f
+     * for the 8-row checkered luminance pattern (ignoring uniform wooden trays above/below),
+     * then derives exact boardLeft, boardTop, boardWidth, and boardHeight.
+     */
+    private void calibrateBoardFromBitmap(Bitmap bmp) {
+        int yMin = clampY((int) (screenH * 0.22f));
+        int yMax = clampY((int) (screenH * 0.78f));
+
+        float approxSize = screenW * 0.944f;
+        float approxLeft = (screenW - approxSize) / 2f;
+        float approxCell = approxSize / 8f;
+
+        int x2 = clampX((int) (approxLeft + 2.18f * approxCell));
+        int x3 = clampX((int) (approxLeft + 3.18f * approxCell));
+        int x4 = clampX((int) (approxLeft + 4.18f * approxCell));
+        int x5 = clampX((int) (approxLeft + 5.18f * approxCell));
+
+        List<Integer> rowTransitions = new ArrayList<>();
+        int prevSign = 0;
+        for (int y = yMin; y <= yMax; y++) {
+            float d = ((lum(bmp.getPixel(x2, y)) - lum(bmp.getPixel(x3, y)))
+                     + (lum(bmp.getPixel(x4, y)) - lum(bmp.getPixel(x5, y)))) * 0.5f;
+            int sign = Math.abs(d) > 25f ? (d > 0 ? 1 : -1) : 0;
+            if (sign != 0) {
+                if (prevSign != 0 && sign != prevSign) {
+                    rowTransitions.add(y);
+                }
+                prevSign = sign;
+            }
+        }
+
+        List<Integer> rDiffs = new ArrayList<>();
+        for (int i = 1; i < rowTransitions.size(); i++) {
+            int gap = rowTransitions.get(i) - rowTransitions.get(i - 1);
+            if (gap >= screenW * 0.08f && gap <= screenW * 0.14f) {
+                rDiffs.add(gap);
+            }
+        }
+        if (rDiffs.isEmpty()) {
+            return;
+        }
+        Collections.sort(rDiffs);
+        float cellH = rDiffs.get(rDiffs.size() / 2);
+
+        int bestStartIdx = 0;
+        int bestRun = 0;
+        for (int i = 0; i < rowTransitions.size(); i++) {
+            int run = 1;
+            for (int j = i + 1; j < rowTransitions.size(); j++) {
+                int gap = rowTransitions.get(j) - rowTransitions.get(j - 1);
+                if (Math.abs(gap - cellH) <= cellH * 0.25f) run++;
+                else break;
+            }
+            if (run > bestRun) {
+                bestRun = run;
+                bestStartIdx = i;
+            }
+        }
+        if (bestRun < 4) {
+            return;
+        }
+
+        float sumTop = 0f;
+        for (int k = 0; k < bestRun; k++) {
+            sumTop += rowTransitions.get(bestStartIdx + k) - (k + 1) * cellH;
+        }
+        float boardTop = sumTop / bestRun;
+        int yRow0 = clampY((int) (boardTop + 0.18f * cellH));
+        float row0Diff = ((lum(bmp.getPixel(x2, yRow0)) - lum(bmp.getPixel(x3, yRow0)))
+                        + (lum(bmp.getPixel(x4, yRow0)) - lum(bmp.getPixel(x5, yRow0)))) * 0.5f;
+        if (Math.abs(row0Diff) < 20f) {
+            boardTop += cellH;
+        }
+        float boardHeight = 8f * cellH;
+
+        // Measure horizontal column edges across middle empty rows (r = 3, 4)
+        int yR3 = clampY((int) (boardTop + 3.5f * cellH));
+        int yR4 = clampY((int) (boardTop + 4.5f * cellH));
+        List<Integer> colTransitions = new ArrayList<>();
+        prevSign = 0;
+        for (int x = 0; x < screenW; x++) {
+            float d = lum(bmp.getPixel(x, yR3)) - lum(bmp.getPixel(x, yR4));
+            int sign = Math.abs(d) > 25f ? (d > 0 ? 1 : -1) : 0;
+            if (sign != 0) {
+                if (prevSign != 0 && sign != prevSign) {
+                    colTransitions.add(x);
+                }
+                prevSign = sign;
+            }
+        }
+
+        List<Integer> cDiffs = new ArrayList<>();
+        for (int i = 1; i < colTransitions.size(); i++) {
+            int gap = colTransitions.get(i) - colTransitions.get(i - 1);
+            if (gap >= screenW * 0.08f && gap <= screenW * 0.14f) {
+                cDiffs.add(gap);
+            }
+        }
+
+        float cellW = approxCell;
+        if (!cDiffs.isEmpty()) {
+            Collections.sort(cDiffs);
+            cellW = cDiffs.get(cDiffs.size() / 2);
+        }
+        float boardWidth = 8f * cellW;
+        float boardLeft = (screenW - boardWidth) / 2f;
+
+        if (colTransitions.size() >= 5) {
+            float sumL = 0f;
+            int cntL = 0;
+            for (int i = 0; i < colTransitions.size(); i++) {
+                if (i == 0 || Math.abs((colTransitions.get(i) - colTransitions.get(i - 1)) - cellW) <= cellW * 0.25f) {
+                    sumL += colTransitions.get(i) - (cntL + 1) * cellW;
+                    cntL++;
+                }
+            }
+            if (cntL >= 4) {
+                boardLeft = sumL / cntL;
+            }
+        }
+
+        calBaseLeft = boardLeft;
+        calBaseTop = boardTop;
+        calBaseWidth = boardWidth;
+        calBaseHeight = boardHeight;
+        hasAutoCalibrated = true;
+
+        Log.i(TAG, String.format(Locale.US,
+                "Auto-calibrated 8x8 board: left=%.1f top=%.1f w=%.1f h=%.1f cellW=%.2f cellH=%.2f",
+                calBaseLeft, calBaseTop, calBaseWidth, calBaseHeight, cellW, cellH));
+    }
+
+    /**
+     * Returns {finalLeft, finalTop, cellW, cellH} combining auto-calibration and saved offsets.
+     */
+    private float[] getEffectiveBoardGrid() {
+        float finalWidth = Math.max(screenW * 0.65f, calBaseWidth + sizeAdjustPx);
+        float finalHeight = Math.max(screenW * 0.65f, calBaseHeight + sizeAdjustPx);
+        float finalLeft = calBaseLeft - sizeAdjustPx / 2f;
+        float finalTop = calBaseTop + yOffsetPx - sizeAdjustPx / 2f;
+        return new float[]{finalLeft, finalTop, finalWidth / 8f, finalHeight / 8f};
+    }
+
+    private float lum(int col) {
+        return 0.299f * Color.red(col) + 0.587f * Color.green(col) + 0.114f * Color.blue(col);
+    }
+
     private void playBestChessMove(Bitmap bmp) {
         if (isDispatchingMove) return;
 
-        final float boardSize = screenW * 0.944f;
-        final float boardLeft = screenW * 0.028f;
-        final float boardTop = (screenH - boardSize) / 2f;
-        final float cellSize = boardSize / 8f;
+        float[] grid = getEffectiveBoardGrid();
+        final float boardLeft = grid[0];
+        final float boardTop = grid[1];
+        final float cellW = grid[2];
+        final float cellH = grid[3];
 
         // 1. Highlight-safe occupancy + RED last-move highlight detection
         final int[][] occScreen = new int[8][8];
         final boolean[][] redScreen = new boolean[8][8];
         for (int r = 0; r < 8; r++) {
             for (int c = 0; c < 8; c++) {
-                occScreen[r][c] = detectSquareColorHighlightSafe(bmp, boardLeft, boardTop, cellSize, r, c);
-                redScreen[r][c] = hasRedHighlight(bmp, boardLeft, boardTop, cellSize, r, c);
+                occScreen[r][c] = detectSquareColorHighlightSafe(bmp, boardLeft, boardTop, cellW, cellH, r, c);
+                redScreen[r][c] = hasRedHighlight(bmp, boardLeft, boardTop, cellW, cellH, r, c);
             }
         }
 
@@ -529,9 +840,11 @@ public class FloatingBotService extends Service {
         int[][] occEngine = mapScreenToEngineOccupancy(occScreen, bottomIsWhite);
         boolean[][] redEngine = mapScreenToEngineRed(redScreen, bottomIsWhite);
 
-        // 2. Starting board: learn 20x20 templates & reset authoritative chesslib Board
+        // 2. Starting board: re-calibrate cleanly, learn 20x20 templates & reset chesslib Board
         if (isStarting) {
-            learnTemplatesFromStartingBoard(bmp, boardLeft, boardTop, cellSize, bottomIsWhite);
+            calibrateBoardFromBitmap(bmp);
+            grid = getEffectiveBoardGrid();
+            learnTemplatesFromStartingBoard(bmp, grid[0], grid[1], grid[2], grid[3], bottomIsWhite);
             if (!isWaitingForOpponent) {
                 cancelPondering();
                 chessEngine.resetBoard();
@@ -543,11 +856,11 @@ public class FloatingBotService extends Service {
                 sameMoveRetryCount = 0;
             }
             if (!playAsWhite) {
-                setStateText(" " + getEngineTag() + "|WAIT|WHT ");
+                setStateText(" " + getEngineTag() + " WAIT ");
                 return;
             }
         } else if (!gameInitialized) {
-            gameInitialized = repairBoardFromTemplates(bmp, boardLeft, boardTop, cellSize, occScreen);
+            gameInitialized = repairBoardFromTemplates(bmp, boardLeft, boardTop, cellW, cellH, occScreen);
         }
 
         String precomputedReplyUci = null;
@@ -574,7 +887,7 @@ public class FloatingBotService extends Service {
 
                 if (sameMoveRetryCount >= 2) {
                     blacklistedMoves.add(attemptedKey);
-                    tapNeutralEmptySquare(occScreen, boardLeft, boardTop, cellSize);
+                    tapNeutralEmptySquare(occScreen, boardLeft, boardTop, cellW, cellH);
                     sameMoveRetryCount = 0;
                     failedMoveKey = null;
                     lastAttemptedMove = null;
@@ -597,7 +910,7 @@ public class FloatingBotService extends Service {
                     } else {
                         long elapsed = System.currentTimeMillis() - ourMoveTimestamp;
                         if (elapsed < SYNC_TIMEOUT_MS) {
-                            setStateText(" " + getEngineTag() + "|SYNC|" + (playAsWhite ? "BLK" : "WHT") + " ");
+                            setStateText(" " + getEngineTag() + " SYNC ");
                             return;
                         }
                         String tolMoveUci = chessEngine.syncAndGetOpponentMove(
@@ -611,7 +924,7 @@ public class FloatingBotService extends Service {
                 } else {
                     long elapsed = System.currentTimeMillis() - ourMoveTimestamp;
                     if (elapsed < SYNC_TIMEOUT_MS) {
-                        setStateText(" " + getEngineTag() + "|WAIT|" + (playAsWhite ? "BLK" : "WHT") + " ");
+                        setStateText(" " + getEngineTag() + " WAIT ");
                         return;
                     }
                     cancelPondering();
@@ -642,17 +955,18 @@ public class FloatingBotService extends Service {
 
         int expectedSign = playAsWhite ? 1 : -1;
         if (chosenMove != null && occEngine[chosenMove[0]][chosenMove[1]] != expectedSign) {
-            repairBoardFromTemplates(bmp, boardLeft, boardTop, cellSize, occScreen);
+            repairBoardFromTemplates(bmp, boardLeft, boardTop, cellW, cellH, occScreen);
             chosenMove = chessEngine.getBestMove(playAsWhite, blacklistedMoves);
             usedPrecomputed = false;
         }
         if (chosenMove == null) {
-            setStateText(" " + getEngineTag() + "|NO_MOVE ");
+            setStateText(" " + getEngineTag() + " NO_MOVE ");
             return;
         }
 
         final int[] move = chosenMove;
         final String moveKey = ChessEngine.coordsToKey(move[0], move[1], move[2], move[3]);
+        final String moveUci = ChessEngine.coordsToUci(move[0], move[1], move[2], move[3]);
         final boolean useDragFallback = (sameMoveRetryCount == 1 && moveKey.equals(failedMoveKey));
 
         final int scrFr = bottomIsWhite ? move[0] : (7 - move[0]);
@@ -660,10 +974,15 @@ public class FloatingBotService extends Service {
         final int scrTr = bottomIsWhite ? move[2] : (7 - move[2]);
         final int scrTc = bottomIsWhite ? move[3] : (7 - move[3]);
 
-        final float fromX = boardLeft + (scrFc + 0.5f) * cellSize;
-        final float fromY = boardTop + (scrFr + 0.5f) * cellSize;
-        final float toX = boardLeft + (scrTc + 0.5f) * cellSize;
-        final float toY = boardTop + (scrTr + 0.5f) * cellSize;
+        final float effLeft = grid[0];
+        final float effTop = grid[1];
+        final float effCellW = grid[2];
+        final float effCellH = grid[3];
+
+        final float fromX = effLeft + (scrFc + 0.5f) * effCellW;
+        final float fromY = effTop + (scrFr + 0.5f) * effCellH;
+        final float toX = effLeft + (scrTc + 0.5f) * effCellW;
+        final float toY = effTop + (scrTr + 0.5f) * effCellH;
 
         occupancyBeforeOurMove = copyGrid(occEngine);
         lastAttemptedMove = move;
@@ -672,14 +991,14 @@ public class FloatingBotService extends Service {
         }
         isDispatchingMove = true;
 
-        String modeTag = usedPrecomputed ? "FAST " : (useDragFallback ? "DRAG " : "MOVE ");
-        setStateText(" " + getEngineTag() + " " + modeTag + scrFr + scrFc + "-" + scrTr + scrTc + " ");
+        String prefix = getEngineTag() + (usedPrecomputed ? " FAST " : (useDragFallback ? " DRAG " : " "));
+        setStateText(" " + prefix + moveUci + " ");
 
         handler.post(new Runnable() {
             @Override
             public void run() {
                 if (useDragFallback) {
-                    tapNeutralEmptySquareDirect(occScreen, boardLeft, boardTop, cellSize);
+                    tapNeutralEmptySquareDirect(occScreen, effLeft, effTop, effCellW, effCellH);
                     handler.postDelayed(new Runnable() {
                         @Override
                         public void run() {
@@ -689,33 +1008,39 @@ public class FloatingBotService extends Service {
                     }, 250);
                 } else {
                     AutoClickService.tap(fromX, fromY);
-                    // Wait 220ms and verify BLUE legal-move highlight on destination square
+                    // Wait 250ms and verify BLUE selection highlight before completing 500ms tap
                     handler.postDelayed(new Runnable() {
                         @Override
                         public void run() {
                             Bitmap checkBmp = captureScreenBitmap();
                             if (checkBmp != null) {
                                 boolean toBlue = hasBlueHighlight(
-                                        checkBmp, boardLeft, boardTop, cellSize, scrTr, scrTc);
+                                        checkBmp, effLeft, effTop, effCellW, effCellH, scrTr, scrTc);
                                 boolean otherBlue = hasAnyOtherBlueHighlight(
-                                        checkBmp, boardLeft, boardTop, cellSize, scrTr, scrTc);
+                                        checkBmp, effLeft, effTop, effCellW, effCellH, scrTr, scrTc);
+                                boolean anyBlue = toBlue || otherBlue;
+
                                 if (!toBlue && otherBlue) {
-                                    // Out of sync: deselect, repair FEN from 12 learned templates + occupancy
-                                    tapNeutralEmptySquareDirect(occScreen, boardLeft, boardTop, cellSize);
+                                    // Board FEN out of sync: deselect and repair from 12 learned templates
+                                    checkBmp.recycle();
+                                    Bitmap repairSrc = captureScreenBitmap();
+                                    tapNeutralEmptySquareDirect(occScreen, effLeft, effTop, effCellW, effCellH);
                                     cancelPondering();
                                     isWaitingForOpponent = false;
                                     lastAttemptedMove = null;
                                     occupancyBeforeOurMove = null;
                                     setStateText(" " + getEngineTag() + " RESYNC ");
-                                    final Bitmap repairBmp = checkBmp;
+                                    final Bitmap repairBmp = repairSrc;
                                     botExecutor.execute(new Runnable() {
                                         @Override
                                         public void run() {
                                             try {
-                                                repairBoardFromFreshBitmap(
-                                                        repairBmp, boardLeft, boardTop, cellSize);
+                                                if (repairBmp != null) {
+                                                    repairBoardFromFreshBitmap(
+                                                            repairBmp, effLeft, effTop, effCellW, effCellH);
+                                                }
                                             } finally {
-                                                repairBmp.recycle();
+                                                if (repairBmp != null) repairBmp.recycle();
                                                 isDispatchingMove = false;
                                             }
                                         }
@@ -723,6 +1048,19 @@ public class FloatingBotService extends Service {
                                     return;
                                 }
                                 checkBmp.recycle();
+
+                                if (!anyBlue) {
+                                    // fromSquare was NOT selected -> re-tap fromSquare once with 150ms hold
+                                    AutoClickService.tapHold(fromX, fromY, 150);
+                                    handler.postDelayed(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            AutoClickService.tap(toX, toY);
+                                            onOurMoveDispatched(move);
+                                        }
+                                    }, 350);
+                                    return;
+                                }
                             }
 
                             handler.postDelayed(new Runnable() {
@@ -731,9 +1069,9 @@ public class FloatingBotService extends Service {
                                     AutoClickService.tap(toX, toY);
                                     onOurMoveDispatched(move);
                                 }
-                            }, 230);
+                            }, 250);
                         }
-                    }, 220);
+                    }, 250);
                 }
             }
         });
@@ -772,18 +1110,18 @@ public class FloatingBotService extends Service {
     }
 
     private boolean repairBoardFromFreshBitmap(
-            Bitmap bmp, float boardLeft, float boardTop, float cellSize) {
+            Bitmap bmp, float boardLeft, float boardTop, float cellW, float cellH) {
         int[][] freshOcc = new int[8][8];
         for (int r = 0; r < 8; r++) {
             for (int c = 0; c < 8; c++) {
-                freshOcc[r][c] = detectSquareColorHighlightSafe(bmp, boardLeft, boardTop, cellSize, r, c);
+                freshOcc[r][c] = detectSquareColorHighlightSafe(bmp, boardLeft, boardTop, cellW, cellH, r, c);
             }
         }
-        return repairBoardFromTemplates(bmp, boardLeft, boardTop, cellSize, freshOcc);
+        return repairBoardFromTemplates(bmp, boardLeft, boardTop, cellW, cellH, freshOcc);
     }
 
     private boolean repairBoardFromTemplates(
-            Bitmap bmp, float boardLeft, float boardTop, float cellSize, int[][] occScreen) {
+            Bitmap bmp, float boardLeft, float boardTop, float cellW, float cellH, int[][] occScreen) {
         if (templatesLearned) {
             int[][] detectedPieces = new int[8][8];
             for (int sr = 0; sr < 8; sr++) {
@@ -794,7 +1132,7 @@ public class FloatingBotService extends Service {
                         detectedPieces[er][ec] = 0;
                     } else {
                         detectedPieces[er][ec] = classifyPieceFromTemplate(
-                                bmp, boardLeft, boardTop, cellSize, sr, sc, occScreen[sr][sc]);
+                                bmp, boardLeft, boardTop, cellW, cellH, sr, sc, occScreen[sr][sc]);
                     }
                 }
             }
@@ -804,18 +1142,15 @@ public class FloatingBotService extends Service {
         return chessEngine.setBoardFromOccupancyFallback(occEngine, playAsWhite);
     }
 
-    /**
-     * Checks corners and edge of cell (r, c) for the game's RED last-move highlight.
-     */
     private boolean hasRedHighlight(
-            Bitmap bmp, float boardLeft, float boardTop, float cellSize, int r, int c) {
+            Bitmap bmp, float boardLeft, float boardTop, float cellW, float cellH, int r, int c) {
         float[][] offsets = {
                 {0.12f, 0.12f}, {0.88f, 0.12f}, {0.12f, 0.88f}, {0.88f, 0.88f}, {0.50f, 0.10f}
         };
         int hits = 0;
         for (float[] off : offsets) {
-            int px = clampX((int) (boardLeft + (c + off[0]) * cellSize));
-            int py = clampY((int) (boardTop + (r + off[1]) * cellSize));
+            int px = clampX((int) (boardLeft + (c + off[0]) * cellW));
+            int py = clampY((int) (boardTop + (r + off[1]) * cellH));
             if (isRedHighlightPixel(bmp.getPixel(px, py))) {
                 hits++;
             }
@@ -823,19 +1158,16 @@ public class FloatingBotService extends Service {
         return hits >= 2;
     }
 
-    /**
-     * Checks center & corners of cell (r, c) for the game's BLUE legal-move highlight.
-     */
     private boolean hasBlueHighlight(
-            Bitmap bmp, float boardLeft, float boardTop, float cellSize, int r, int c) {
+            Bitmap bmp, float boardLeft, float boardTop, float cellW, float cellH, int r, int c) {
         float[][] offsets = {
                 {0.50f, 0.50f}, {0.50f, 0.36f}, {0.50f, 0.64f},
                 {0.12f, 0.12f}, {0.88f, 0.12f}, {0.12f, 0.88f}, {0.88f, 0.88f}
         };
         int hits = 0;
         for (float[] off : offsets) {
-            int px = clampX((int) (boardLeft + (c + off[0]) * cellSize));
-            int py = clampY((int) (boardTop + (r + off[1]) * cellSize));
+            int px = clampX((int) (boardLeft + (c + off[0]) * cellW));
+            int py = clampY((int) (boardTop + (r + off[1]) * cellH));
             if (isBlueHighlightPixel(bmp.getPixel(px, py))) {
                 hits++;
             }
@@ -844,11 +1176,11 @@ public class FloatingBotService extends Service {
     }
 
     private boolean hasAnyOtherBlueHighlight(
-            Bitmap bmp, float boardLeft, float boardTop, float cellSize, int skipR, int skipC) {
+            Bitmap bmp, float boardLeft, float boardTop, float cellW, float cellH, int skipR, int skipC) {
         for (int r = 0; r < 8; r++) {
             for (int c = 0; c < 8; c++) {
                 if (r == skipR && c == skipC) continue;
-                if (hasBlueHighlight(bmp, boardLeft, boardTop, cellSize, r, c)) {
+                if (hasBlueHighlight(bmp, boardLeft, boardTop, cellW, cellH, r, c)) {
                     return true;
                 }
             }
@@ -871,21 +1203,19 @@ public class FloatingBotService extends Service {
         return b > r + 20 && b > g + 10;
     }
 
-    /**
-     * Samples a tight 3x3 cross in the inner 30% of cell (r, c), ignoring red/blue highlights.
-     */
     private int detectSquareColorHighlightSafe(
-            Bitmap bmp, float boardLeft, float boardTop, float cellSize, int r, int c) {
-        float cx = boardLeft + (c + 0.5f) * cellSize;
-        float cy = boardTop + (r + 0.5f) * cellSize;
-        float step = cellSize * 0.09f;
+            Bitmap bmp, float boardLeft, float boardTop, float cellW, float cellH, int r, int c) {
+        float cx = boardLeft + (c + 0.5f) * cellW;
+        float cy = boardTop + (r + 0.5f) * cellH;
+        float stepX = cellW * 0.09f;
+        float stepY = cellH * 0.09f;
 
         int wp = 0;
         int bp = 0;
         for (int dy = -1; dy <= 1; dy++) {
-            int py = clampY((int) (cy + dy * step));
+            int py = clampY((int) (cy + dy * stepY));
             for (int dx = -1; dx <= 1; dx++) {
-                int px = clampX((int) (cx + dx * step));
+                int px = clampX((int) (cx + dx * stepX));
                 int col = bmp.getPixel(px, py);
                 int weight = (dx == 0 && dy == 0) ? 2 : 1;
                 if (isWhitePiecePixel(col)) wp += weight;
@@ -898,7 +1228,7 @@ public class FloatingBotService extends Service {
     }
 
     private void learnTemplatesFromStartingBoard(
-            Bitmap bmp, float boardLeft, float boardTop, float cellSize, boolean isBottomWhite) {
+            Bitmap bmp, float boardLeft, float boardTop, float cellW, float cellH, boolean isBottomWhite) {
         int[][] whiteSums = new int[7][TEMPLATE_SIZE];
         int[][] blackSums = new int[7][TEMPLATE_SIZE];
         int[] whiteCounts = new int[7];
@@ -912,7 +1242,7 @@ public class FloatingBotService extends Service {
                 if (piece == 0) continue;
                 int type = Math.abs(piece);
                 int color = piece > 0 ? 1 : -1;
-                int[] sil = extractPieceSilhouette(bmp, boardLeft, boardTop, cellSize, sr, sc, color);
+                int[] sil = extractPieceSilhouette(bmp, boardLeft, boardTop, cellW, cellH, sr, sc, color);
                 if (color > 0) {
                     whiteCounts[type]++;
                     for (int i = 0; i < TEMPLATE_SIZE; i++) whiteSums[type][i] += sil[i];
@@ -942,18 +1272,19 @@ public class FloatingBotService extends Service {
     }
 
     private int[] extractPieceSilhouette(
-            Bitmap bmp, float boardLeft, float boardTop, float cellSize, int r, int c, int color) {
+            Bitmap bmp, float boardLeft, float boardTop, float cellW, float cellH, int r, int c, int color) {
         final int scanDim = 24;
         int[][] raw = new int[scanDim][scanDim];
-        float x0 = boardLeft + (c + 0.10f) * cellSize;
-        float y0 = boardTop + (r + 0.10f) * cellSize;
-        float span = cellSize * 0.80f;
+        float x0 = boardLeft + (c + 0.10f) * cellW;
+        float y0 = boardTop + (r + 0.10f) * cellH;
+        float spanW = cellW * 0.80f;
+        float spanH = cellH * 0.80f;
 
         int sumX = 0, sumY = 0, count = 0;
         for (int sy = 0; sy < scanDim; sy++) {
-            int py = clampY((int) (y0 + (sy + 0.5f) * span / scanDim));
+            int py = clampY((int) (y0 + (sy + 0.5f) * spanH / scanDim));
             for (int sx = 0; sx < scanDim; sx++) {
-                int px = clampX((int) (x0 + (sx + 0.5f) * span / scanDim));
+                int px = clampX((int) (x0 + (sx + 0.5f) * spanW / scanDim));
                 int col = bmp.getPixel(px, py);
                 boolean hit = (color > 0)
                         ? (isWhitePiecePixel(col) || isBlackPiecePixel(col))
@@ -988,8 +1319,8 @@ public class FloatingBotService extends Service {
     }
 
     private int classifyPieceFromTemplate(
-            Bitmap bmp, float boardLeft, float boardTop, float cellSize, int r, int c, int color) {
-        int[] sil = extractPieceSilhouette(bmp, boardLeft, boardTop, cellSize, r, c, color);
+            Bitmap bmp, float boardLeft, float boardTop, float cellW, float cellH, int r, int c, int color) {
+        int[] sil = extractPieceSilhouette(bmp, boardLeft, boardTop, cellW, cellH, r, c, color);
         int[][] templates = (color > 0) ? whiteTemplates : blackTemplates;
 
         int bestType = 1;
@@ -1010,6 +1341,19 @@ public class FloatingBotService extends Service {
             }
         }
         return color * bestType;
+    }
+
+    private void saveCalibToPrefs() {
+        getSharedPreferences(CALIB_PREFS, MODE_PRIVATE).edit()
+                .putFloat("yOffsetPx", yOffsetPx)
+                .putFloat("sizeAdjustPx", sizeAdjustPx)
+                .apply();
+    }
+
+    private void loadCalibFromPrefs() {
+        SharedPreferences prefs = getSharedPreferences(CALIB_PREFS, MODE_PRIVATE);
+        yOffsetPx = prefs.getFloat("yOffsetPx", 0f);
+        sizeAdjustPx = prefs.getFloat("sizeAdjustPx", 0f);
     }
 
     private void saveTemplatesToPrefs() {
@@ -1048,8 +1392,8 @@ public class FloatingBotService extends Service {
     }
 
     private void tapNeutralEmptySquare(
-            int[][] occScreen, float boardLeft, float boardTop, float cellSize) {
-        final float[] pt = findNeutralEmptySquareCoords(occScreen, boardLeft, boardTop, cellSize);
+            int[][] occScreen, float boardLeft, float boardTop, float cellW, float cellH) {
+        final float[] pt = findNeutralEmptySquareCoords(occScreen, boardLeft, boardTop, cellW, cellH);
         handler.post(new Runnable() {
             @Override
             public void run() {
@@ -1059,13 +1403,13 @@ public class FloatingBotService extends Service {
     }
 
     private void tapNeutralEmptySquareDirect(
-            int[][] occScreen, float boardLeft, float boardTop, float cellSize) {
-        float[] pt = findNeutralEmptySquareCoords(occScreen, boardLeft, boardTop, cellSize);
+            int[][] occScreen, float boardLeft, float boardTop, float cellW, float cellH) {
+        float[] pt = findNeutralEmptySquareCoords(occScreen, boardLeft, boardTop, cellW, cellH);
         AutoClickService.tap(pt[0], pt[1]);
     }
 
     private float[] findNeutralEmptySquareCoords(
-            int[][] occScreen, float boardLeft, float boardTop, float cellSize) {
+            int[][] occScreen, float boardLeft, float boardTop, float cellW, float cellH) {
         int targetR = -1, targetC = -1;
         int[] prefRows = {3, 4, 2, 5, 1, 6, 0, 7};
         for (int r : prefRows) {
@@ -1083,8 +1427,8 @@ public class FloatingBotService extends Service {
             targetC = 3;
         }
         return new float[]{
-                boardLeft + (targetC + 0.5f) * cellSize,
-                boardTop + (targetR + 0.5f) * cellSize
+                boardLeft + (targetC + 0.5f) * cellW,
+                boardTop + (targetR + 0.5f) * cellH
         };
     }
 
@@ -1213,6 +1557,8 @@ public class FloatingBotService extends Service {
         isBotRunning = false;
         cancelPondering();
         handler.removeCallbacks(botRunnable);
+        handler.removeCallbacks(hideDotsRunnable);
+        removeDotOverlay();
         chessEngine.destroy();
         botExecutor.shutdownNow();
         ponderExecutor.shutdownNow();
@@ -1230,5 +1576,54 @@ public class FloatingBotService extends Service {
     @Override
     public IBinder onBind(Intent intent) {
         return null;
+    }
+
+    private static class DotOverlayView extends View {
+        private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint dotOutlinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint dotFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private float left, top, cellW, cellH;
+
+        DotOverlayView(Context context) {
+            super(context);
+            borderPaint.setStyle(Paint.Style.STROKE);
+            borderPaint.setStrokeWidth(3f);
+            borderPaint.setColor(Color.argb(180, 0, 230, 118));
+
+            dotOutlinePaint.setStyle(Paint.Style.FILL);
+            dotOutlinePaint.setColor(Color.argb(220, 0, 40, 0));
+
+            dotFillPaint.setStyle(Paint.Style.FILL);
+            dotFillPaint.setColor(Color.argb(240, 0, 230, 118));
+        }
+
+        void setGrid(float left, float top, float cellW, float cellH) {
+            this.left = left;
+            this.top = top;
+            this.cellW = cellW;
+            this.cellH = cellH;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            if (cellW <= 0 || cellH <= 0) return;
+
+            int[] loc = new int[2];
+            getLocationOnScreen(loc);
+            float ox = left - loc[0];
+            float oy = top - loc[1];
+
+            canvas.drawRect(ox, oy, ox + 8f * cellW, oy + 8f * cellH, borderPaint);
+            for (int r = 0; r < 8; r++) {
+                float cy = oy + (r + 0.5f) * cellH;
+                for (int c = 0; c < 8; c++) {
+                    float cx = ox + (c + 0.5f) * cellW;
+                    canvas.drawCircle(cx, cy, 7f, dotOutlinePaint);
+                    canvas.drawCircle(cx, cy, 4.5f, dotFillPaint);
+                }
+            }
+        }
     }
 }
