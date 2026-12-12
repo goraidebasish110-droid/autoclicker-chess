@@ -96,24 +96,44 @@ public class ChessEngine {
         }
     }
 
-    public int[] getBestMoveForWhite(int depth) {
-        List<int[]> moves = generateLegalMoves(true);
+    public int[] getBestMove(boolean forWhite, int depth) {
+        List<int[]> moves = generateLegalMoves(forWhite);
         if (moves.isEmpty()) return null;
         sortMoves(moves);
 
         int[] bestMove = moves.get(0);
-        int bestScore = Integer.MIN_VALUE;
+        int bestScore = forWhite ? Integer.MIN_VALUE : Integer.MAX_VALUE;
         for (int[] m : moves) {
             int[][] saved = getBoardCopy();
             applyMove(m[0], m[1], m[2], m[3]);
-            int score = alphaBeta(depth - 1, Integer.MIN_VALUE + 1, Integer.MAX_VALUE - 1, false);
+            int score = alphaBeta(depth - 1, Integer.MIN_VALUE + 1, Integer.MAX_VALUE - 1, !forWhite);
             setBoard(saved);
-            if (score > bestScore) {
+            if ((forWhite && score > bestScore) || (!forWhite && score < bestScore)) {
                 bestScore = score;
                 bestMove = m;
             }
         }
         return bestMove;
+    }
+
+    public void syncWithOccupancy(int[][] occ, boolean expectedMoveWasWhite) {
+        int fromR = -1, fromC = -1, toR = -1, toC = -1;
+        for (int r = 0; r < 8; r++) {
+            for (int c = 0; c < 8; c++) {
+                boolean wasTargetColor = expectedMoveWasWhite ? (board[r][c] > 0) : (board[r][c] < 0);
+                int targetSign = expectedMoveWasWhite ? 1 : -1;
+                if (wasTargetColor && occ[r][c] == 0) {
+                    fromR = r;
+                    fromC = c;
+                } else if (!wasTargetColor && occ[r][c] == targetSign) {
+                    toR = r;
+                    toC = c;
+                }
+            }
+        }
+        if (fromR != -1 && toR != -1) {
+            applyMove(fromR, fromC, toR, toC);
+        }
     }
 
     private int alphaBeta(int depth, int alpha, int beta, boolean isWhite) {

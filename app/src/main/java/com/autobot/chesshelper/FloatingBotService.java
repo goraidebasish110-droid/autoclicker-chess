@@ -57,6 +57,7 @@ public class FloatingBotService extends Service {
     private WindowManager windowManager;
     private View floatView;
     private Button btnToggle;
+    private Button btnSideToggle;
     private TextView tvState;
 
     private MediaProjection mediaProjection;
@@ -70,6 +71,8 @@ public class FloatingBotService extends Service {
     private boolean isWaitingForOpponent = false;
     private boolean isDispatchingMove = false;
     private boolean templatesLearned = false;
+    private boolean playAsWhite = true;
+    private boolean bottomIsWhite = true;
     private long lastAdCloseCheckTime = 0L;
     private long ourMoveTimestamp = 0L;
 
@@ -139,8 +142,10 @@ public class FloatingBotService extends Service {
         windowManager.addView(floatView, params);
 
         btnToggle = floatView.findViewById(R.id.btn_toggle_bot);
+        btnSideToggle = floatView.findViewById(R.id.btn_side_toggle);
         tvState = floatView.findViewById(R.id.tv_float_state);
         Button btnClose = floatView.findViewById(R.id.btn_close_float);
+        updateSideButtonUI();
         tvState.setText(templatesLearned ? " IDLE|LEARNED " : " IDLE ");
 
         btnToggle.setOnClickListener(new View.OnClickListener() {
@@ -161,6 +166,22 @@ public class FloatingBotService extends Service {
                     btnToggle.setBackgroundColor(Color.parseColor("#4CAF50"));
                     tvState.setText(templatesLearned ? " PAUSED|LEARNED " : " PAUSED ");
                     handler.removeCallbacks(botRunnable);
+                }
+            }
+        });
+
+        btnSideToggle.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                playAsWhite = !playAsWhite;
+                isWaitingForOpponent = false;
+                lastBoardAfterOurMove = null;
+                updateSideButtonUI();
+                String sideTag = playAsWhite ? "W" : "B";
+                if (isBotRunning) {
+                    tvState.setText((templatesLearned ? " LEARNED|" : " NO_TPL|") + sideTag + " ");
+                } else {
+                    tvState.setText(" IDLE|" + sideTag + " ");
                 }
             }
         });
@@ -194,6 +215,17 @@ public class FloatingBotService extends Service {
                 return false;
             }
         });
+    }
+
+    private void updateSideButtonUI() {
+        if (btnSideToggle == null) return;
+        if (playAsWhite) {
+            btnSideToggle.setText("W");
+            btnSideToggle.setBackgroundColor(Color.parseColor("#1976D2"));
+        } else {
+            btnSideToggle.setText("B");
+            btnSideToggle.setBackgroundColor(Color.parseColor("#424242"));
+        }
     }
 
     @Override
@@ -301,6 +333,13 @@ public class FloatingBotService extends Service {
         bmp.recycle();
     }
 
+    private boolean isGameOverPopupVisible(Bitmap bmp) {
+        int btnCenter = bmp.getPixel((int) (screenW * 0.58f), (int) (screenH * 0.625f));
+        int btnEdge = bmp.getPixel((int) (screenW * 0.54f), (int) (screenH * 0.625f));
+        int overlayBg = bmp.getPixel((int) (screenW * 0.50f), (int) (screenH * 0.44f));
+        return isBright(btnCenter, 200) && isDark(btnEdge, 45) && isDark(overlayBg, 70);
+    }
+
     private boolean isChessBoardVisible(Bitmap bmp) {
         if (isGameOverPopupVisible(bmp)) return false;
         int[] ys = {clampY((int) (screenH * 0.47f)), clampY((int) (screenH * 0.53f))};
@@ -345,153 +384,58 @@ public class FloatingBotService extends Service {
         return alternations >= 4;
     }
 
-    private boolean isGameOverPopupVisible(Bitmap bmp) {
-        int btnCenter = bmp.getPixel((int) (screenW * 0.58f), (int) (screenH * 0.625f));
-        int btnEdge = bmp.getPixel((int) (screenW * 0.54f), (int) (screenH * 0.625f));
-        int overlayBg = bmp.getPixel((int) (screenW * 0.50f), (int) (screenH * 0.44f));
-        return isBright(btnCenter, 200) && isDark(btnEdge, 45) && isDark(overlayBg, 70);
-    }
-
     /**
-     * Scans vertical and horizontal strips for the wooden board edges and refines
-     * the bounding box using alternating light/dark 8x8 square grid transitions.
-     * Returns {boardLeft, boardTop, boardRight, boardBottom}, or null if no board is visible.
+     * Anchors the 8x8 board at screenW * 0.944f centered, and fine-tunes by at most +/- 2%
+     * using only the middle empty rows (r = 3, 4) alternation so top/bottom captured-piece
+     * trays never distort the board bounds.
      */
     private float[] detectBoardBounds(Bitmap bmp) {
-        int minY = (int) (screenH * 0.08f);
-        int maxY = (int) (screenH * 0.94f);
-        int[] sampleXs = {
-                (int) (screenW * 0.14f), (int) (screenW * 0.26f),
-                (int) (screenW * 0.38f), (int) (screenW * 0.50f),
-                (int) (screenW * 0.62f), (int) (screenW * 0.74f),
-                (int) (screenW * 0.86f)
-        };
+        float boardSize = screenW * 0.944f;
+        float baseLeft = (screenW - boardSize) / 2f;
+        float baseTop = (screenH - boardSize) / 2f;
 
-        int maxGapV = Math.max(16, (int) (screenW * 0.04f));
-        int bestTop = -1, bestBottom = -1, bestVLen = 0;
-        int curTop = -1, curLastWood = -1;
+        float maxShift = boardSize * 0.02f;
+        float bestLeft = baseLeft;
+        float bestTop = baseTop;
+        float baseScore = scoreMiddleRowsAlternation(bmp, baseLeft, baseTop, boardSize);
+        float bestScore = baseScore + 8f;
 
-        for (int y = minY; y < maxY; y += 2) {
-            boolean hasWood = false;
-            for (int x : sampleXs) {
-                if (isWoodColor(bmp.getPixel(x, y))) {
-                    hasWood = true;
-                    break;
-                }
-            }
-            if (hasWood) {
-                if (curTop == -1) curTop = y;
-                curLastWood = y;
-                int len = curLastWood - curTop;
-                if (len > bestVLen) {
-                    bestVLen = len;
-                    bestTop = curTop;
-                    bestBottom = curLastWood;
-                }
-            } else if (curTop != -1 && (y - curLastWood) > maxGapV) {
-                curTop = -1;
-            }
-        }
-
-        if (bestVLen < screenW * 0.65f) {
-            return null;
-        }
-
-        int yMid = (bestTop + bestBottom) / 2;
-        int dy = (int) (bestVLen * 0.14f);
-        int[] sampleYs = {
-                Math.max(0, yMid - dy),
-                yMid,
-                Math.min(screenH - 1, yMid + dy)
-        };
-
-        int maxGapH = Math.max(12, (int) (screenW * 0.03f));
-        int bestLeft = -1, bestRight = -1, bestHLen = 0;
-        int curLeft = -1, curLastWoodX = -1;
-
-        for (int x = 0; x < screenW; x += 2) {
-            boolean hasWood = false;
-            for (int y : sampleYs) {
-                if (isWoodColor(bmp.getPixel(x, y))) {
-                    hasWood = true;
-                    break;
-                }
-            }
-            if (hasWood) {
-                if (curLeft == -1) curLeft = x;
-                curLastWoodX = x;
-                int len = curLastWoodX - curLeft;
-                if (len > bestHLen) {
-                    bestHLen = len;
-                    bestLeft = curLeft;
-                    bestRight = curLastWoodX;
-                }
-            } else if (curLeft != -1 && (x - curLastWoodX) > maxGapH) {
-                curLeft = -1;
-            }
-        }
-
-        if (bestHLen < screenW * 0.65f) {
-            return null;
-        }
-
-        // Refine to the exact 8x8 square grid using alternating square luminance contrast
-        float bestScore = Float.NEGATIVE_INFINITY;
-        float refinedLeft = bestLeft;
-        float refinedTop = (bestTop + bestBottom - bestHLen) / 2f;
-        float refinedSize = bestHLen;
-
-        float centerTopBase = (bestTop + bestBottom - bestHLen) / 2f;
-        float maxInset = bestHLen * 0.05f;
-        float maxShiftY = Math.max(bestVLen * 0.05f, Math.abs(bestVLen - bestHLen) * 0.55f);
-
-        for (int i = 0; i <= 6; i++) {
-            float inset = (maxInset * i) / 6f;
-            float candLeft = bestLeft + inset;
-            float candSize = bestHLen - 2f * inset;
-            if (candSize < screenW * 0.65f) continue;
-
-            for (int j = -4; j <= 4; j++) {
-                float candTop = centerTopBase + (maxShiftY * j) / 4f;
-                if (candTop < 0 || candTop + candSize >= screenH) continue;
-
-                float score = scoreGridAlternation(bmp, candLeft, candTop, candSize);
+        for (int ix = -4; ix <= 4; ix++) {
+            float candLeft = baseLeft + (maxShift * ix) / 4f;
+            if (candLeft < 0 || candLeft + boardSize > screenW) continue;
+            for (int iy = -4; iy <= 4; iy++) {
+                float candTop = baseTop + (maxShift * iy) / 4f;
+                if (candTop < 0 || candTop + boardSize > screenH) continue;
+                float score = scoreMiddleRowsAlternation(bmp, candLeft, candTop, boardSize);
                 if (score > bestScore) {
                     bestScore = score;
-                    refinedLeft = candLeft;
-                    refinedTop = candTop;
-                    refinedSize = candSize;
+                    bestLeft = candLeft;
+                    bestTop = candTop;
                 }
             }
         }
 
-        if (bestScore < 12f) {
-            // Confirm this is not an unrelated screen if grid alternation is absent
-            return null;
+        if (baseScore <= 10f && bestScore <= 10f) {
+            return new float[]{baseLeft, baseTop, baseLeft + boardSize, baseTop + boardSize};
         }
-
-        return new float[]{
-                refinedLeft,
-                refinedTop,
-                refinedLeft + refinedSize,
-                refinedTop + refinedSize
-        };
+        return new float[]{bestLeft, bestTop, bestLeft + boardSize, bestTop + boardSize};
     }
 
-    private float scoreGridAlternation(Bitmap bmp, float left, float top, float size) {
+    private float scoreMiddleRowsAlternation(Bitmap bmp, float left, float top, float size) {
         float cell = size / 8f;
         float evenSum = 0f, oddSum = 0f;
         int evenCount = 0, oddCount = 0;
 
-        for (int r = 2; r <= 5; r++) {
+        for (int r = 3; r <= 4; r++) {
             for (int c = 0; c < 8; c++) {
                 int cx = clampX((int) (left + (c + 0.5f) * cell));
                 int cy = clampY((int) (top + (r + 0.5f) * cell));
-                int px = clampX((int) (left + (c + 0.25f) * cell));
-                int py = clampY((int) (top + (r + 0.25f) * cell));
-                int col = isWhitePiecePixel(bmp.getPixel(cx, cy)) || isBlackPiecePixel(bmp.getPixel(cx, cy))
+                int px = clampX((int) (left + (c + 0.22f) * cell));
+                int py = clampY((int) (top + (r + 0.22f) * cell));
+                int centerCol = bmp.getPixel(cx, cy);
+                int col = (isWhitePiecePixel(centerCol) || isBlackPiecePixel(centerCol))
                         ? bmp.getPixel(px, py)
-                        : bmp.getPixel(cx, cy);
+                        : centerCol;
                 float lum = 0.299f * Color.red(col) + 0.587f * Color.green(col) + 0.114f * Color.blue(col);
                 if (((r + c) & 1) == 0) {
                     evenSum += lum;
@@ -504,20 +448,6 @@ public class FloatingBotService extends Service {
         }
         if (evenCount == 0 || oddCount == 0) return 0f;
         return (evenSum / evenCount) - (oddSum / oddCount);
-    }
-
-    private float[] getFallbackBoardBounds() {
-        float boardSize = screenW * 0.945f;
-        float boardLeft = (screenW - boardSize) / 2f;
-        float boardTop = (screenH - boardSize) / 2f;
-        return new float[]{boardLeft, boardTop, boardLeft + boardSize, boardTop + boardSize};
-    }
-
-    private boolean isWoodColor(int col) {
-        int r = Color.red(col);
-        int g = Color.green(col);
-        int b = Color.blue(col);
-        return r > 55 && (r > g + 10) && (r > b + 15);
     }
 
     private void closeRewardAd() {
@@ -538,69 +468,93 @@ public class FloatingBotService extends Service {
 
     private void playBestChessMove(Bitmap bmp, float[] bounds) {
         if (isDispatchingMove) return;
-        if (bounds == null) bounds = getFallbackBoardBounds();
 
         float boardLeft = bounds[0];
         float boardTop = bounds[1];
         float cellSize = (bounds[2] - bounds[0]) / 8f;
 
-        // 1. Detect color occupancy (1 = White, -1 = Black, 0 = Empty)
-        int[][] occupancy = new int[8][8];
+        // 1. Detect color occupancy in screen coordinates (1 = White, -1 = Black, 0 = Empty)
+        int[][] occScreen = new int[8][8];
         for (int r = 0; r < 8; r++) {
             for (int c = 0; c < 8; c++) {
-                occupancy[r][c] = detectSquareColor(bmp, boardLeft, boardTop, cellSize, r, c);
+                occScreen[r][c] = detectSquareColor(bmp, boardLeft, boardTop, cellSize, r, c);
             }
         }
 
-        // 2. If starting board detected, learn 16x16 piece silhouette templates
-        if (isStartingBoardOccupancy(occupancy)) {
-            learnTemplatesFromStartingBoard(bmp, boardLeft, boardTop, cellSize);
-            chessEngine.resetBoard();
-            isWaitingForOpponent = false;
-            lastBoardAfterOurMove = null;
+        // 2. Auto-detect board orientation (bottomIsWhite) and check starting board
+        bottomIsWhite = detectBottomIsWhite(occScreen);
+        if (isStartingBoardOccupancy(occScreen)) {
+            learnTemplatesFromStartingBoard(bmp, boardLeft, boardTop, cellSize, bottomIsWhite);
+            if (!isWaitingForOpponent) {
+                chessEngine.resetBoard();
+                lastBoardAfterOurMove = null;
+            }
         }
 
-        if (!templatesLearned) {
-            tvState.setText(" PLAY|NO_TPL ");
-            return;
+        // 3. Map occupancy / piece classifications into standard engine board coordinates
+        int[][] occEngine = new int[8][8];
+        for (int sr = 0; sr < 8; sr++) {
+            for (int sc = 0; sc < 8; sc++) {
+                int er = bottomIsWhite ? sr : (7 - sr);
+                int ec = bottomIsWhite ? sc : (7 - sc);
+                occEngine[er][ec] = occScreen[sr][sc];
+            }
         }
 
-        // 3. Classify all 64 squares using the learned 16x16 templates
-        int[][] detectedBoard = new int[8][8];
-        for (int r = 0; r < 8; r++) {
-            for (int c = 0; c < 8; c++) {
-                if (occupancy[r][c] == 0) {
-                    detectedBoard[r][c] = 0;
-                } else {
-                    detectedBoard[r][c] = classifyPieceFromTemplate(
-                            bmp, boardLeft, boardTop, cellSize, r, c, occupancy[r][c]);
+        int[][] detectedBoard;
+        if (templatesLearned) {
+            detectedBoard = new int[8][8];
+            for (int sr = 0; sr < 8; sr++) {
+                for (int sc = 0; sc < 8; sc++) {
+                    int er = bottomIsWhite ? sr : (7 - sr);
+                    int ec = bottomIsWhite ? sc : (7 - sc);
+                    if (occScreen[sr][sc] == 0) {
+                        detectedBoard[er][ec] = 0;
+                    } else {
+                        detectedBoard[er][ec] = classifyPieceFromTemplate(
+                                bmp, boardLeft, boardTop, cellSize, sr, sc, occScreen[sr][sc]);
+                    }
                 }
             }
+            chessEngine.setBoard(detectedBoard);
+        } else {
+            // Occupancy-only fallback: never block moves when templates aren't learned yet
+            chessEngine.syncWithOccupancy(occEngine, !playAsWhite);
+            detectedBoard = reconcileBoardWithOccupancy(chessEngine.getBoardCopy(), occEngine);
+            chessEngine.setBoard(detectedBoard);
         }
 
         // 4. Wait until opponent AI moves (or 4-second timeout fallback) to prevent double-moves
         if (isWaitingForOpponent && lastBoardAfterOurMove != null) {
-            boolean opponentMoved = hasOpponentMoved(lastBoardAfterOurMove, detectedBoard);
+            boolean opponentMoved = hasOpponentMoved(lastBoardAfterOurMove, occEngine, !playAsWhite);
             boolean timedOut = (System.currentTimeMillis() - ourMoveTimestamp) >= OPPONENT_WAIT_TIMEOUT_MS;
             if (!opponentMoved && !timedOut) {
-                tvState.setText(" LEARNED|BLK ");
+                String tplTag = templatesLearned ? "LEARNED" : "NO_TPL";
+                String oppTag = playAsWhite ? "BLK" : "WHT";
+                tvState.setText(" " + tplTag + "|" + oppTag + " ");
                 return;
             }
             isWaitingForOpponent = false;
         }
 
-        tvState.setText(" LEARNED|WHT ");
-        chessEngine.setBoard(detectedBoard);
-        final int[] move = chessEngine.getBestMoveForWhite(3);
-        if (move == null) return;
+        final int[] move = chessEngine.getBestMove(playAsWhite, 3);
+        if (move == null) {
+            tvState.setText(" NO_MOVE ");
+            return;
+        }
 
-        final float fromX = boardLeft + (move[1] + 0.5f) * cellSize;
-        final float fromY = boardTop + (move[0] + 0.5f) * cellSize;
-        final float toX = boardLeft + (move[3] + 0.5f) * cellSize;
-        final float toY = boardTop + (move[2] + 0.5f) * cellSize;
+        final int scrFr = bottomIsWhite ? move[0] : (7 - move[0]);
+        final int scrFc = bottomIsWhite ? move[1] : (7 - move[1]);
+        final int scrTr = bottomIsWhite ? move[2] : (7 - move[2]);
+        final int scrTc = bottomIsWhite ? move[3] : (7 - move[3]);
+
+        final float fromX = boardLeft + (scrFc + 0.5f) * cellSize;
+        final float fromY = boardTop + (scrFr + 0.5f) * cellSize;
+        final float toX = boardLeft + (scrTc + 0.5f) * cellSize;
+        final float toY = boardTop + (scrTr + 0.5f) * cellSize;
 
         isDispatchingMove = true;
-        tvState.setText(" MOVE " + move[0] + move[1] + "-" + move[2] + move[3] + " ");
+        tvState.setText(" MOVE " + scrFr + scrFc + "-" + scrTr + scrTc + " ");
         AutoClickService.tap(fromX, fromY);
         handler.postDelayed(new Runnable() {
             @Override
@@ -615,12 +569,54 @@ public class FloatingBotService extends Service {
         }, 380);
     }
 
-    private boolean hasOpponentMoved(int[][] expectedAfterOurMove, int[][] currentDetected) {
+    private int[][] reconcileBoardWithOccupancy(int[][] engineBoard, int[][] occEngine) {
+        int[][] out = new int[8][8];
         for (int r = 0; r < 8; r++) {
             for (int c = 0; c < 8; c++) {
-                boolean wasBlack = expectedAfterOurMove[r][c] < 0;
-                boolean isBlack = currentDetected[r][c] < 0;
-                if (wasBlack != isBlack) {
+                int occ = occEngine[r][c];
+                if (occ == 0) {
+                    out[r][c] = 0;
+                } else if ((occ > 0 && engineBoard[r][c] > 0) || (occ < 0 && engineBoard[r][c] < 0)) {
+                    out[r][c] = engineBoard[r][c];
+                } else {
+                    out[r][c] = occ;
+                }
+            }
+        }
+        return out;
+    }
+
+    private boolean detectBottomIsWhite(int[][] occ) {
+        int botWhite = 0, botBlack = 0, topWhite = 0, topBlack = 0;
+        for (int r = 0; r <= 1; r++) {
+            for (int c = 0; c < 8; c++) {
+                if (occ[r][c] > 0) topWhite++;
+                else if (occ[r][c] < 0) topBlack++;
+            }
+        }
+        for (int r = 6; r <= 7; r++) {
+            for (int c = 0; c < 8; c++) {
+                if (occ[r][c] > 0) botWhite++;
+                else if (occ[r][c] < 0) botBlack++;
+            }
+        }
+        if (botWhite > botBlack && botWhite >= 4) return true;
+        if (botBlack > botWhite && botBlack >= 4) return false;
+        if (topBlack > topWhite && topBlack >= 4) return true;
+        if (topWhite > topBlack && topWhite >= 4) return false;
+        return playAsWhite;
+    }
+
+    private boolean hasOpponentMoved(int[][] expectedAfterOurMove, int[][] currentOccEngine, boolean opponentIsWhite) {
+        for (int r = 0; r < 8; r++) {
+            for (int c = 0; c < 8; c++) {
+                boolean wasOpp = opponentIsWhite
+                        ? (expectedAfterOurMove[r][c] > 0)
+                        : (expectedAfterOurMove[r][c] < 0);
+                boolean isOpp = opponentIsWhite
+                        ? (currentOccEngine[r][c] > 0)
+                        : (currentOccEngine[r][c] < 0);
+                if (wasOpp != isOpp) {
                     return true;
                 }
             }
@@ -631,47 +627,60 @@ public class FloatingBotService extends Service {
     private int detectSquareColor(Bitmap bmp, float boardLeft, float boardTop, float cellSize, int r, int c) {
         int whitePixels = 0;
         int blackPixels = 0;
-        float x0 = boardLeft + (c + 0.14f) * cellSize;
-        float y0 = boardTop + (r + 0.14f) * cellSize;
-        float span = cellSize * 0.72f;
+        float x0 = boardLeft + (c + 0.18f) * cellSize;
+        float y0 = boardTop + (r + 0.18f) * cellSize;
+        float span = cellSize * 0.64f;
 
-        for (int sy = 0; sy < 8; sy++) {
-            int py = clampY((int) (y0 + (sy + 0.5f) * span / 8f));
-            for (int sx = 0; sx < 8; sx++) {
-                int px = clampX((int) (x0 + (sx + 0.5f) * span / 8f));
+        for (int sy = 0; sy < 10; sy++) {
+            int py = clampY((int) (y0 + (sy + 0.5f) * span / 10f));
+            for (int sx = 0; sx < 10; sx++) {
+                int px = clampX((int) (x0 + (sx + 0.5f) * span / 10f));
                 int col = bmp.getPixel(px, py);
                 if (isWhitePiecePixel(col)) whitePixels++;
                 else if (isBlackPiecePixel(col)) blackPixels++;
             }
         }
-        if (whitePixels >= 5 && whitePixels > blackPixels) return 1;
-        if (blackPixels >= 5 && blackPixels > whitePixels) return -1;
+        if (whitePixels >= 12 && whitePixels > blackPixels) return 1;
+        if (blackPixels >= 12 && blackPixels > whitePixels) return -1;
         return 0;
     }
 
     private boolean isStartingBoardOccupancy(int[][] occ) {
+        int topBlack = 0, topWhite = 0, botBlack = 0, botWhite = 0, midNonZero = 0;
         for (int r = 0; r < 8; r++) {
-            int expectedColor = (r <= 1) ? -1 : (r >= 6 ? 1 : 0);
             for (int c = 0; c < 8; c++) {
-                if (occ[r][c] != expectedColor) return false;
+                int v = occ[r][c];
+                if (r <= 1) {
+                    if (v < 0) topBlack++;
+                    else if (v > 0) topWhite++;
+                } else if (r >= 6) {
+                    if (v > 0) botWhite++;
+                    else if (v < 0) botBlack++;
+                } else if (v != 0) {
+                    midNonZero++;
+                }
             }
         }
-        return true;
+        if (midNonZero > 2) return false;
+        return (topBlack >= 12 && botWhite >= 12) || (topWhite >= 12 && botBlack >= 12);
     }
 
-    private void learnTemplatesFromStartingBoard(Bitmap bmp, float boardLeft, float boardTop, float cellSize) {
+    private void learnTemplatesFromStartingBoard(
+            Bitmap bmp, float boardLeft, float boardTop, float cellSize, boolean isBottomWhite) {
         int[][] whiteSums = new int[7][TEMPLATE_SIZE];
         int[][] blackSums = new int[7][TEMPLATE_SIZE];
         int[] whiteCounts = new int[7];
         int[] blackCounts = new int[7];
 
-        for (int r = 0; r < 8; r++) {
-            for (int c = 0; c < 8; c++) {
-                int piece = STARTING_BOARD[r][c];
+        for (int sr = 0; sr < 8; sr++) {
+            for (int sc = 0; sc < 8; sc++) {
+                int er = isBottomWhite ? sr : (7 - sr);
+                int ec = isBottomWhite ? sc : (7 - sc);
+                int piece = STARTING_BOARD[er][ec];
                 if (piece == 0) continue;
                 int type = Math.abs(piece);
                 int color = piece > 0 ? 1 : -1;
-                int[] sil = extractPieceSilhouette(bmp, boardLeft, boardTop, cellSize, r, c, color);
+                int[] sil = extractPieceSilhouette(bmp, boardLeft, boardTop, cellSize, sr, sc, color);
                 if (color > 0) {
                     whiteCounts[type]++;
                     for (int i = 0; i < TEMPLATE_SIZE; i++) whiteSums[type][i] += sil[i];
@@ -700,16 +709,13 @@ public class FloatingBotService extends Service {
         saveTemplatesToPrefs();
     }
 
-    /**
-     * Extracts a centroid-centered 16x16 normalized binary silhouette for a piece inside square (r, c).
-     */
     private int[] extractPieceSilhouette(
             Bitmap bmp, float boardLeft, float boardTop, float cellSize, int r, int c, int color) {
         final int scanDim = 20;
         int[][] raw = new int[scanDim][scanDim];
-        float x0 = boardLeft + (c + 0.10f) * cellSize;
-        float y0 = boardTop + (r + 0.10f) * cellSize;
-        float span = cellSize * 0.80f;
+        float x0 = boardLeft + (c + 0.12f) * cellSize;
+        float y0 = boardTop + (r + 0.12f) * cellSize;
+        float span = cellSize * 0.76f;
 
         int sumX = 0, sumY = 0, count = 0;
         for (int sy = 0; sy < scanDim; sy++) {
@@ -730,7 +736,6 @@ public class FloatingBotService extends Service {
         int[] out = new int[TEMPLATE_SIZE];
         if (count == 0) return out;
 
-        // Center the silhouette at (8, 8) inside the 16x16 grid while preserving relative piece scale
         float cx = (float) sumX / count;
         float cy = (float) sumY / count;
         float scale = (float) scanDim / TEMPLATE_DIM;
@@ -813,7 +818,10 @@ public class FloatingBotService extends Service {
     }
 
     private boolean isBlackPiecePixel(int col) {
-        return Color.red(col) < 55 && Color.green(col) < 55 && Color.blue(col) < 55;
+        int r = Color.red(col);
+        int g = Color.green(col);
+        int b = Color.blue(col);
+        return r < 45 && g < 45 && b < 45 && Math.abs(r - b) <= 10;
     }
 
     private int clampX(int x) {
