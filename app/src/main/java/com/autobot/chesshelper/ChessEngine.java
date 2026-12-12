@@ -25,13 +25,15 @@ import java.util.Set;
 
 /**
  * Authoritative chess engine backed by chesslib.Board for 100% legal move verification
- * and Stockfish UCI engine (native libstockfish.so) with Depth-4 Alpha-Beta + Quiescence fallback.
+ * and Stockfish UCI engine (MultiPV 3 capture-maximizing + fast pondering) with
+ * Depth-4 Alpha-Beta + Quiescence fallback.
  */
 public class ChessEngine {
     private static final int MAX_SEARCH_DEPTH = 4;
     private static final int MAX_QUIESCENCE_DEPTH = 4;
-    private static final long SEARCH_TIME_BUDGET_MS = 900L;
-    private static final long STOCKFISH_MOVETIME_MS = 800L;
+    private static final long SEARCH_TIME_BUDGET_MS = 850L;
+    private static final long STOCKFISH_MOVETIME_MS = 750L;
+    private static final long STOCKFISH_PONDER_MOVETIME_MS = 150L;
     private static final int INF = 1_000_000;
     private static final int MATE_SCORE = 200_000;
 
@@ -151,6 +153,7 @@ public class ChessEngine {
             }
             sendUciCommand("setoption name Threads value 2");
             sendUciCommand("setoption name Hash value 32");
+            sendUciCommand("setoption name MultiPV value 3");
             sendUciCommand("setoption name Skill Level value " + skillLevel);
             sendUciCommand("setoption name UCI_LimitStrength value false");
             sendUciCommand("isready");
@@ -241,6 +244,12 @@ public class ChessEngine {
         board.setEnableEvents(false);
     }
 
+    public Board getBoardClone() {
+        Board copy = board.clone();
+        copy.setEnableEvents(false);
+        return copy;
+    }
+
     public int[][] getBoardCopy() {
         int[][] out = new int[8][8];
         for (int r = 0; r < 8; r++) {
@@ -252,23 +261,25 @@ public class ChessEngine {
     }
 
     public boolean matchesOccupancy(int[][] occEngine) {
-        for (int r = 0; r < 8; r++) {
-            for (int c = 0; c < 8; c++) {
-                int p = pieceToInt(board.getPiece(toSquare(r, c)));
-                int sign = Integer.compare(p, 0);
-                if (sign != occEngine[r][c]) return false;
-            }
+        return countOccupancyMismatch(board, occEngine) == 0;
+    }
+
+    public void ensureSideToMove(boolean forWhite) {
+        Side side = forWhite ? Side.WHITE : Side.BLACK;
+        if (board.getSideToMove() != side) {
+            board.setSideToMove(side);
         }
-        return true;
     }
 
     /**
      * Hybrid move sync: finds the legal chesslib move whose resulting occupancy matches
-     * the observed 8x8 color occupancy on screen (including castling, en passant, promotions).
+     * the observed 8x8 color occupancy on screen (including castling, en passant, captures).
+     * Returns the matched opponent UCI move string, or null if no legal move reduces mismatch.
      */
-    public boolean syncWithOpponentMove(int[][] occEngine, boolean opponentIsWhite) {
-        if (matchesOccupancy(occEngine)) {
-            return true;
+    public String syncAndGetOpponentMove(int[][] occEngine, boolean opponentIsWhite, int maxTolerance) {
+        int currentMismatch = countOccupancyMismatch(board, occEngine);
+        if (currentMismatch == 0) {
+            return null;
         }
         Side expectedSide = opponentIsWhite ? Side.WHITE : Side.BLACK;
         if (board.getSideToMove() != expectedSide) {
@@ -279,14 +290,14 @@ public class ChessEngine {
         try {
             legalMoves = board.legalMoves();
         } catch (Exception e) {
-            return false;
+            return null;
         }
 
         Move bestMatch = null;
         int bestMismatch = Integer.MAX_VALUE;
         for (Move m : legalMoves) {
             board.doMove(m, false);
-            int mismatch = countOccupancyMismatch(occEngine);
+            int mismatch = countOccupancyMismatch(board, occEngine);
             board.undoMove();
             if (mismatch < bestMismatch) {
                 bestMismatch = mismatch;
@@ -300,20 +311,34 @@ public class ChessEngine {
             }
         }
 
-        if (bestMatch != null && bestMismatch <= 1) {
+        if (bestMatch != null && (bestMismatch == 0
+                || (bestMismatch <= maxTolerance && bestMismatch < currentMismatch))) {
             board.doMove(bestMatch, false);
-            return true;
+            return bestMatch.toString().toLowerCase(Locale.US);
         }
-        return false;
+        return null;
     }
 
-    public boolean setBoardFromDetectedPieces(int[][] detectedPieces, boolean sideToMoveIsWhite) {
+    public boolean syncWithOpponentMove(int[][] occEngine, boolean opponentIsWhite) {
+        if (matchesOccupancy(occEngine)) return true;
+        return syncAndGetOpponentMove(occEngine, opponentIsWhite, 1) != null;
+    }
+
+    public boolean setBoardFromOccupancyFallback(int[][] occEngine, boolean sideToMoveIsWhite) {
+        int[][] current = getBoardCopy();
         int[][] fixed = new int[8][8];
         boolean hasWhiteKing = false;
         boolean hasBlackKing = false;
         for (int r = 0; r < 8; r++) {
             for (int c = 0; c < 8; c++) {
-                fixed[r][c] = detectedPieces[r][c];
+                int occ = occEngine[r][c];
+                if (occ == 0) {
+                    fixed[r][c] = 0;
+                } else if ((occ > 0 && current[r][c] > 0) || (occ < 0 && current[r][c] < 0)) {
+                    fixed[r][c] = current[r][c];
+                } else {
+                    fixed[r][c] = occ;
+                }
                 if (fixed[r][c] == 6) hasWhiteKing = true;
                 if (fixed[r][c] == -6) hasBlackKing = true;
             }
@@ -332,17 +357,25 @@ public class ChessEngine {
                 hasBlackKing = true;
             }
         }
-        if (!hasWhiteKing || !hasBlackKing) {
-            return false;
-        }
-
-        String fen = buildFen(fixed, sideToMoveIsWhite);
+        if (!hasWhiteKing || !hasBlackKing) return false;
         try {
             Board rebuilt = new Board();
             rebuilt.setEnableEvents(false);
-            rebuilt.loadFromFen(fen);
+            rebuilt.loadFromFen(buildFen(fixed, sideToMoveIsWhite));
             board = rebuilt;
             return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public boolean isMoveLegal(String uciMove, Set<String> blacklistedMoves) {
+        if (uciMove == null) return false;
+        try {
+            List<Move> legalMoves = board.legalMoves();
+            Move m = findLegalMoveByUci(uciMove, legalMoves);
+            if (m == null) return false;
+            return blacklistedMoves == null || !blacklistedMoves.contains(moveToKey(m));
         } catch (Exception e) {
             return false;
         }
@@ -385,11 +418,7 @@ public class ChessEngine {
     }
 
     public int[] getBestMove(boolean forWhite, Set<String> blacklistedMoves) {
-        Side side = forWhite ? Side.WHITE : Side.BLACK;
-        if (board.getSideToMove() != side) {
-            board.setSideToMove(side);
-        }
-
+        ensureSideToMove(forWhite);
         List<Move> legalMoves;
         try {
             legalMoves = board.legalMoves();
@@ -402,56 +431,254 @@ public class ChessEngine {
 
         List<Move> allowedMoves = filterAllowedMoves(legalMoves, blacklistedMoves);
 
-        // 1. Try Stockfish UCI engine first
+        // 1. Try Stockfish UCI engine (with MultiPV 3 capture maximization)
         if (stockfishReady || (stockfishPath != null && startStockfishProcess())) {
-            Move sfMove = queryStockfishBestMove(board.getFen(), allowedMoves, legalMoves);
+            Move sfMove = queryStockfishBestMove(
+                    board, allowedMoves, legalMoves, STOCKFISH_MOVETIME_MS, true);
             if (sfMove != null && legalMoves.contains(sfMove)) {
                 return moveToCoords(sfMove);
             }
         }
 
-        // 2. Fallback: Depth-4 Iterative-Deepening Alpha-Beta + Quiescence Search over chesslib
-        return searchAlphaBetaBestMove(forWhite, legalMoves, allowedMoves);
+        // 2. Fallback: Depth-4 Iterative-Deepening Alpha-Beta + Quiescence Search
+        return searchAlphaBetaBestMove(board, forWhite, legalMoves, allowedMoves, SEARCH_TIME_BUDGET_MS);
+    }
+
+    /**
+     * Returns top 6-8 most likely opponent legal replies (captures, checks, promotions, center moves)
+     * for background pondering right after we tap our move.
+     */
+    public List<Move> getTopLikelyOpponentMoves(Board postOurMoveBoard, int limit) {
+        List<Move> legal;
+        try {
+            legal = postOurMoveBoard.legalMoves();
+        } catch (Exception e) {
+            return Collections.emptyList();
+        }
+        if (legal == null || legal.isEmpty()) return Collections.emptyList();
+        orderMoves(postOurMoveBoard, legal);
+        int count = Math.min(limit, legal.size());
+        return new ArrayList<>(legal.subList(0, count));
+    }
+
+    /**
+     * Fast pre-calculation of our best reply on a pondered board state (used by background thread).
+     */
+    public String computeFastPonderReply(Board boardAfterOpp, boolean ourSideWhite) {
+        try {
+            Side expected = ourSideWhite ? Side.WHITE : Side.BLACK;
+            if (boardAfterOpp.getSideToMove() != expected) {
+                boardAfterOpp.setSideToMove(expected);
+            }
+            List<Move> legal = boardAfterOpp.legalMoves();
+            if (legal == null || legal.isEmpty()) return null;
+
+            if (stockfishReady) {
+                Move sfMove = queryStockfishBestMove(
+                        boardAfterOpp, legal, legal, STOCKFISH_PONDER_MOVETIME_MS, true);
+                if (sfMove != null && legal.contains(sfMove)) {
+                    return sfMove.toString().toLowerCase(Locale.US);
+                }
+            }
+            int[] ab = searchAlphaBetaBestMove(boardAfterOpp, ourSideWhite, legal, legal, 160L);
+            if (ab != null) {
+                return coordsToUci(ab[0], ab[1], ab[2], ab[3]);
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
     }
 
     private synchronized Move queryStockfishBestMove(
-            String fen, List<Move> allowedMoves, List<Move> allLegalMoves) {
+            Board targetBoard,
+            List<Move> allowedMoves,
+            List<Move> allLegalMoves,
+            long movetimeMs,
+            boolean maximizeCaptures) {
         if (!stockfishReady) return null;
         try {
-            sendUciCommand("position fen " + fen);
+            sendUciCommand("position fen " + targetBoard.getFen());
             if (allowedMoves.size() < allLegalMoves.size() && !allowedMoves.isEmpty()) {
                 StringBuilder cmd = new StringBuilder("go movetime ")
-                        .append(STOCKFISH_MOVETIME_MS)
+                        .append(movetimeMs)
                         .append(" searchmoves");
                 for (Move m : allowedMoves) {
                     cmd.append(' ').append(m.toString().toLowerCase(Locale.US));
                 }
                 sendUciCommand(cmd.toString());
             } else {
-                sendUciCommand("go movetime " + STOCKFISH_MOVETIME_MS);
+                sendUciCommand("go movetime " + movetimeMs);
             }
 
-            long deadline = System.currentTimeMillis() + STOCKFISH_MOVETIME_MS + 1500L;
+            String[] pvUci = new String[3];
+            int[] pvCp = new int[3];
+            boolean[] pvIsMate = new boolean[3];
+            int[] pvMateIn = new int[3];
+            int deepestDepth = -1;
+            String bestMoveToken = null;
+
+            long deadline = System.currentTimeMillis() + movetimeMs + 1500L;
             while (System.currentTimeMillis() < deadline) {
                 String line = sfReader.readLine();
                 if (line == null) {
                     stockfishReady = false;
                     return null;
                 }
-                if (line.startsWith("bestmove")) {
+                if (line.startsWith("info ") && line.contains(" pv ")) {
+                    parseMultiPvInfo(line, pvUci, pvCp, pvIsMate, pvMateIn, deepestDepthHolder);
+                    if (deepestDepthHolder[0] > deepestDepth) {
+                        deepestDepth = deepestDepthHolder[0];
+                    }
+                } else if (line.startsWith("bestmove")) {
                     String[] parts = line.trim().split("\\s+");
                     if (parts.length >= 2 && !"(none)".equals(parts[1])) {
-                        Move matched = findLegalMoveByUci(parts[1], allLegalMoves);
-                        if (matched != null) return matched;
+                        bestMoveToken = parts[1];
                     }
-                    return null;
+                    break;
                 }
             }
-            sendUciCommand("stop");
+
+            if (bestMoveToken == null) {
+                sendUciCommand("stop");
+                return null;
+            }
+
+            // Score-maximizing strategy: if ahead and opponent still has material > 500cp,
+            // prefer a safe winning capture among MultiPV 1..3 before rushing checkmate.
+            if (maximizeCaptures) {
+                Side ourSide = targetBoard.getSideToMove();
+                Side oppSide = ourSide.flip();
+                int oppMaterial = countNonKingMaterial(targetBoard, oppSide);
+                int ourMaterial = countNonKingMaterial(targetBoard, ourSide);
+                if (oppMaterial > 500 && (ourMaterial >= oppMaterial + 200 || pvIsMate[0] || pvCp[0] >= 250)) {
+                    Move chosenCapture = pickBestWinningCapture(
+                            targetBoard, allLegalMoves, pvUci, pvCp, pvIsMate, pvMateIn);
+                    if (chosenCapture != null) {
+                        return chosenCapture;
+                    }
+                }
+            }
+
+            return findLegalMoveByUci(bestMoveToken, allLegalMoves);
         } catch (Exception e) {
             stockfishReady = false;
         }
         return null;
+    }
+
+    private final int[] deepestDepthHolder = new int[]{-1};
+
+    private void parseMultiPvInfo(
+            String line,
+            String[] pvUci,
+            int[] pvCp,
+            boolean[] pvIsMate,
+            int[] pvMateIn,
+            int[] depthHolder) {
+        String[] tok = line.trim().split("\\s+");
+        int depth = -1;
+        int multipv = 1;
+        boolean hasScore = false;
+        boolean isMate = false;
+        int scoreVal = 0;
+        String firstPvMove = null;
+
+        for (int i = 0; i < tok.length; i++) {
+            String t = tok[i];
+            if ("depth".equals(t) && i + 1 < tok.length) {
+                depth = parseIntSafe(tok[++i], -1);
+            } else if ("multipv".equals(t) && i + 1 < tok.length) {
+                multipv = parseIntSafe(tok[++i], 1);
+            } else if ("score".equals(t) && i + 2 < tok.length) {
+                String kind = tok[++i];
+                int val = parseIntSafe(tok[++i], 0);
+                hasScore = true;
+                if ("mate".equals(kind)) {
+                    isMate = true;
+                    scoreVal = val;
+                } else {
+                    isMate = false;
+                    scoreVal = val;
+                }
+            } else if ("pv".equals(t) && i + 1 < tok.length) {
+                firstPvMove = tok[i + 1];
+                break;
+            }
+        }
+
+        if (depth < 1 || !hasScore || firstPvMove == null || multipv < 1 || multipv > 3) return;
+        if (depth > depthHolder[0]) {
+            depthHolder[0] = depth;
+            for (int k = 0; k < 3; k++) {
+                pvUci[k] = null;
+                pvCp[k] = 0;
+                pvIsMate[k] = false;
+                pvMateIn[k] = 0;
+            }
+        }
+        if (depth == depthHolder[0]) {
+            int idx = multipv - 1;
+            pvUci[idx] = firstPvMove;
+            pvIsMate[idx] = isMate;
+            if (isMate) {
+                pvMateIn[idx] = scoreVal;
+                pvCp[idx] = scoreVal > 0 ? 50000 : -50000;
+            } else {
+                pvCp[idx] = scoreVal;
+            }
+        }
+    }
+
+    private Move pickBestWinningCapture(
+            Board targetBoard,
+            List<Move> legalMoves,
+            String[] pvUci,
+            int[] pvCp,
+            boolean[] pvIsMate,
+            int[] pvMateIn) {
+        int pv0Score = pvIsMate[0] ? (pvMateIn[0] > 0 ? 50000 : -50000) : pvCp[0];
+        if (pv0Score < 200) return null;
+
+        Move bestCap = null;
+        int bestCapValue = -1;
+        for (int k = 0; k < 3; k++) {
+            if (pvUci[k] == null) continue;
+            Move m = findLegalMoveByUci(pvUci[k], legalMoves);
+            if (m == null) continue;
+            Piece captured = targetBoard.getPiece(m.getTo());
+            if (captured == Piece.NONE) continue;
+
+            boolean stillWinning = pvIsMate[k]
+                    ? (pvMateIn[k] > 0)
+                    : (pvCp[k] >= Math.max(200, pv0Score - 250));
+            if (!stillWinning) continue;
+
+            // Avoid blatant piece blunders on a capture (ensure move doesn't drop big material)
+            int capVal = PIECE_VALUES[captured.getPieceType().ordinal()];
+            if (capVal > bestCapValue) {
+                bestCapValue = capVal;
+                bestCap = m;
+            }
+        }
+        return bestCap;
+    }
+
+    private int countNonKingMaterial(Board b, Side side) {
+        int total = 0;
+        for (Piece p : b.boardToArray()) {
+            if (p != Piece.NONE && p.getPieceSide() == side && p.getPieceType() != PieceType.KING) {
+                total += PIECE_VALUES[p.getPieceType().ordinal()];
+            }
+        }
+        return total;
+    }
+
+    private static int parseIntSafe(String s, int def) {
+        try {
+            return Integer.parseInt(s);
+        } catch (Exception e) {
+            return def;
+        }
     }
 
     private Move findLegalMoveByUci(String uci, List<Move> legalMoves) {
@@ -473,15 +700,16 @@ public class ChessEngine {
     }
 
     private int[] searchAlphaBetaBestMove(
-            boolean forWhite, List<Move> legalMoves, List<Move> allowedMoves) {
-        Board searchBoard = board.clone();
+            Board sourceBoard, boolean forWhite, List<Move> legalMoves,
+            List<Move> allowedMoves, long budgetMs) {
+        Board searchBoard = sourceBoard.clone();
         searchBoard.setEnableEvents(false);
 
         List<Move> candidates = new ArrayList<>(allowedMoves);
         orderMoves(searchBoard, candidates);
 
         Move bestCompletedMove = candidates.get(0);
-        searchDeadlineMs = System.currentTimeMillis() + SEARCH_TIME_BUDGET_MS;
+        searchDeadlineMs = System.currentTimeMillis() + budgetMs;
         searchAborted = false;
 
         for (int depth = 1; depth <= MAX_SEARCH_DEPTH; depth++) {
@@ -496,6 +724,9 @@ public class ChessEngine {
                     break;
                 }
 
+                Piece cap = searchBoard.getPiece(m.getTo());
+                int capBonus = (cap != Piece.NONE) ? 25 : 0;
+
                 searchBoard.doMove(m, false);
                 int score = alphaBeta(searchBoard, depth - 1, alpha, beta, !forWhite, 1);
                 searchBoard.undoMove();
@@ -504,15 +735,16 @@ public class ChessEngine {
                     break;
                 }
 
+                int adjustedScore = forWhite ? (score + capBonus) : (score - capBonus);
                 if (forWhite) {
-                    if (score > bestScore) {
-                        bestScore = score;
+                    if (adjustedScore > bestScore) {
+                        bestScore = adjustedScore;
                         depthBestMove = m;
                     }
                     if (score > alpha) alpha = score;
                 } else {
-                    if (score < bestScore) {
-                        bestScore = score;
+                    if (adjustedScore < bestScore) {
+                        bestScore = adjustedScore;
                         depthBestMove = m;
                     }
                     if (score < beta) beta = score;
@@ -558,6 +790,23 @@ public class ChessEngine {
 
     public static String coordsToKey(int fr, int fc, int tr, int tc) {
         return fr + "" + fc + "-" + tr + "" + tc;
+    }
+
+    public static String coordsToUci(int fr, int fc, int tr, int tc) {
+        return "" + (char) ('a' + fc) + (char) ('8' - fr)
+                + (char) ('a' + tc) + (char) ('8' - tr);
+    }
+
+    public static int[] uciToCoords(String uci) {
+        if (uci == null || uci.length() < 4) return null;
+        int fc = uci.charAt(0) - 'a';
+        int fr = '8' - uci.charAt(1);
+        int tc = uci.charAt(2) - 'a';
+        int tr = '8' - uci.charAt(3);
+        if (fr < 0 || fr > 7 || fc < 0 || fc > 7 || tr < 0 || tr > 7 || tc < 0 || tc > 7) {
+            return null;
+        }
+        return new int[]{fr, fc, tr, tc};
     }
 
     private static int[] moveToCoords(Move m) {
@@ -758,11 +1007,11 @@ public class ChessEngine {
         return bonus;
     }
 
-    private int countOccupancyMismatch(int[][] occEngine) {
+    private static int countOccupancyMismatch(Board b, int[][] occEngine) {
         int mismatches = 0;
         for (int r = 0; r < 8; r++) {
             for (int c = 0; c < 8; c++) {
-                int p = pieceToInt(board.getPiece(toSquare(r, c)));
+                int p = pieceToInt(b.getPiece(toSquare(r, c)));
                 if (Integer.compare(p, 0) != occEngine[r][c]) {
                     mismatches++;
                 }
