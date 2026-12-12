@@ -494,18 +494,15 @@ public class FloatingBotService extends Service {
             }
         }
 
-        bottomIsWhite = detectBottomIsWhite(occScreen);
-        int[][] occEngine = new int[8][8];
-        for (int sr = 0; sr < 8; sr++) {
-            for (int sc = 0; sc < 8; sc++) {
-                int er = bottomIsWhite ? sr : (7 - sr);
-                int ec = bottomIsWhite ? sc : (7 - sc);
-                occEngine[er][ec] = occScreen[sr][sc];
-            }
+        boolean isStarting = isStartingBoardOccupancy(occScreen);
+        if (isStarting || !gameInitialized) {
+            bottomIsWhite = detectBottomIsWhite(occScreen);
         }
 
-        // 2. Starting board reset
-        if (isStartingBoardOccupancy(occScreen)) {
+        int[][] occEngine = mapScreenToEngineOccupancy(occScreen, bottomIsWhite);
+
+        // 2. Starting board reset (and lock bottomIsWhite for the duration of the game)
+        if (isStarting) {
             if (!isWaitingForOpponent) {
                 cancelPondering();
                 chessEngine.resetBoard();
@@ -614,6 +611,12 @@ public class FloatingBotService extends Service {
             }
         }
         if (chosenMove == null) {
+            chosenMove = chessEngine.getBestMove(playAsWhite, blacklistedMoves);
+        }
+        // Safety guard: never tap an origin square that doesn't actually contain our piece on screen
+        int expectedSign = playAsWhite ? 1 : -1;
+        if (chosenMove != null && occEngine[chosenMove[0]][chosenMove[1]] != expectedSign) {
+            chessEngine.setBoardFromOccupancyFallback(occEngine, playAsWhite);
             chosenMove = chessEngine.getBestMove(playAsWhite, blacklistedMoves);
         }
         if (chosenMove == null) {
@@ -782,6 +785,18 @@ public class FloatingBotService extends Service {
             }
         }
         return false;
+    }
+
+    private int[][] mapScreenToEngineOccupancy(int[][] occScreen, boolean isBottomWhite) {
+        int[][] occEngine = new int[8][8];
+        for (int sr = 0; sr < 8; sr++) {
+            for (int sc = 0; sc < 8; sc++) {
+                int er = isBottomWhite ? sr : (7 - sr);
+                int ec = isBottomWhite ? sc : (7 - sc);
+                occEngine[er][ec] = occScreen[sr][sc];
+            }
+        }
+        return occEngine;
     }
 
     private int[][] copyGrid(int[][] src) {
