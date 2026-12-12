@@ -1,5 +1,7 @@
 package com.autobot.chesshelper;
 
+import android.content.Context;
+
 import com.github.bhlangonijr.chesslib.Board;
 import com.github.bhlangonijr.chesslib.File;
 import com.github.bhlangonijr.chesslib.Piece;
@@ -10,18 +12,26 @@ import com.github.bhlangonijr.chesslib.Square;
 import com.github.bhlangonijr.chesslib.move.Move;
 import com.github.bhlangonijr.chesslib.move.MoveGenerator;
 
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 /**
- * Authoritative chess engine backed by chesslib.Board for 100% legal move generation
- * and Iterative-Deepening Depth-4 Alpha-Beta + Quiescence Search.
+ * Authoritative chess engine backed by chesslib.Board for 100% legal move verification
+ * and Stockfish UCI engine (native libstockfish.so) with Depth-4 Alpha-Beta + Quiescence fallback.
  */
 public class ChessEngine {
     private static final int MAX_SEARCH_DEPTH = 4;
     private static final int MAX_QUIESCENCE_DEPTH = 4;
     private static final long SEARCH_TIME_BUDGET_MS = 900L;
+    private static final long STOCKFISH_MOVETIME_MS = 800L;
     private static final int INF = 1_000_000;
     private static final int MATE_SCORE = 200_000;
 
@@ -98,8 +108,132 @@ public class ChessEngine {
     private long searchDeadlineMs;
     private boolean searchAborted;
 
+    private String stockfishPath;
+    private Process stockfishProcess;
+    private BufferedReader sfReader;
+    private BufferedWriter sfWriter;
+    private boolean stockfishReady = false;
+    private int skillLevel = 20;
+
     public ChessEngine() {
         resetBoard();
+    }
+
+    public synchronized boolean initStockfish(Context context) {
+        if (context == null) return false;
+        java.io.File sfFile = new java.io.File(
+                context.getApplicationInfo().nativeLibraryDir, "libstockfish.so");
+        if (!sfFile.exists()) {
+            stockfishReady = false;
+            return false;
+        }
+        if (!sfFile.canExecute()) {
+            sfFile.setExecutable(true);
+        }
+        stockfishPath = sfFile.getAbsolutePath();
+        return startStockfishProcess();
+    }
+
+    private synchronized boolean startStockfishProcess() {
+        stopStockfishProcess();
+        if (stockfishPath == null) return false;
+        try {
+            ProcessBuilder pb = new ProcessBuilder(stockfishPath);
+            pb.redirectErrorStream(true);
+            stockfishProcess = pb.start();
+            sfReader = new BufferedReader(new InputStreamReader(stockfishProcess.getInputStream()));
+            sfWriter = new BufferedWriter(new OutputStreamWriter(stockfishProcess.getOutputStream()));
+
+            sendUciCommand("uci");
+            if (!waitForToken("uciok", 3000L)) {
+                stopStockfishProcess();
+                return false;
+            }
+            sendUciCommand("setoption name Threads value 2");
+            sendUciCommand("setoption name Hash value 32");
+            sendUciCommand("setoption name Skill Level value " + skillLevel);
+            sendUciCommand("setoption name UCI_LimitStrength value false");
+            sendUciCommand("isready");
+            if (!waitForToken("readyok", 3000L)) {
+                stopStockfishProcess();
+                return false;
+            }
+            stockfishReady = true;
+            return true;
+        } catch (Exception e) {
+            stopStockfishProcess();
+            return false;
+        }
+    }
+
+    public synchronized void setSkillLevel(int level) {
+        skillLevel = Math.max(0, Math.min(20, level));
+        if (stockfishReady) {
+            try {
+                sendUciCommand("setoption name Skill Level value " + skillLevel);
+                sendUciCommand("setoption name UCI_LimitStrength value false");
+                sendUciCommand("isready");
+                waitForToken("readyok", 1500L);
+            } catch (Exception e) {
+                stockfishReady = false;
+            }
+        }
+    }
+
+    public int getSkillLevel() {
+        return skillLevel;
+    }
+
+    public boolean isStockfishReady() {
+        return stockfishReady;
+    }
+
+    public synchronized void destroy() {
+        stopStockfishProcess();
+    }
+
+    private void stopStockfishProcess() {
+        stockfishReady = false;
+        if (sfWriter != null) {
+            try {
+                sfWriter.write("quit\n");
+                sfWriter.flush();
+                sfWriter.close();
+            } catch (Exception ignored) {
+            }
+            sfWriter = null;
+        }
+        if (sfReader != null) {
+            try {
+                sfReader.close();
+            } catch (Exception ignored) {
+            }
+            sfReader = null;
+        }
+        if (stockfishProcess != null) {
+            try {
+                stockfishProcess.destroy();
+            } catch (Exception ignored) {
+            }
+            stockfishProcess = null;
+        }
+    }
+
+    private void sendUciCommand(String cmd) throws Exception {
+        if (sfWriter == null) throw new IllegalStateException("Stockfish writer closed");
+        sfWriter.write(cmd);
+        sfWriter.write('\n');
+        sfWriter.flush();
+    }
+
+    private boolean waitForToken(String expected, long timeoutMs) throws Exception {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            String line = sfReader.readLine();
+            if (line == null) return false;
+            if (line.contains(expected)) return true;
+        }
+        return false;
     }
 
     public void resetBoard() {
@@ -184,7 +318,6 @@ public class ChessEngine {
                 if (fixed[r][c] == -6) hasBlackKing = true;
             }
         }
-        // Preserve kings from previous board if template recognition missed a king
         if (!hasWhiteKing) {
             Square wk = board.getKingSquare(Side.WHITE);
             if (wk != null && wk != Square.NONE) {
@@ -251,7 +384,7 @@ public class ChessEngine {
         return getBestMove(forWhite, null);
     }
 
-    public int[] getBestMove(boolean forWhite, int[] excludedMove) {
+    public int[] getBestMove(boolean forWhite, Set<String> blacklistedMoves) {
         Side side = forWhite ? Side.WHITE : Side.BLACK;
         if (board.getSideToMove() != side) {
             board.setSideToMove(side);
@@ -267,14 +400,87 @@ public class ChessEngine {
             return null;
         }
 
+        List<Move> allowedMoves = filterAllowedMoves(legalMoves, blacklistedMoves);
+
+        // 1. Try Stockfish UCI engine first
+        if (stockfishReady || (stockfishPath != null && startStockfishProcess())) {
+            Move sfMove = queryStockfishBestMove(board.getFen(), allowedMoves, legalMoves);
+            if (sfMove != null && legalMoves.contains(sfMove)) {
+                return moveToCoords(sfMove);
+            }
+        }
+
+        // 2. Fallback: Depth-4 Iterative-Deepening Alpha-Beta + Quiescence Search over chesslib
+        return searchAlphaBetaBestMove(forWhite, legalMoves, allowedMoves);
+    }
+
+    private synchronized Move queryStockfishBestMove(
+            String fen, List<Move> allowedMoves, List<Move> allLegalMoves) {
+        if (!stockfishReady) return null;
+        try {
+            sendUciCommand("position fen " + fen);
+            if (allowedMoves.size() < allLegalMoves.size() && !allowedMoves.isEmpty()) {
+                StringBuilder cmd = new StringBuilder("go movetime ")
+                        .append(STOCKFISH_MOVETIME_MS)
+                        .append(" searchmoves");
+                for (Move m : allowedMoves) {
+                    cmd.append(' ').append(m.toString().toLowerCase(Locale.US));
+                }
+                sendUciCommand(cmd.toString());
+            } else {
+                sendUciCommand("go movetime " + STOCKFISH_MOVETIME_MS);
+            }
+
+            long deadline = System.currentTimeMillis() + STOCKFISH_MOVETIME_MS + 1500L;
+            while (System.currentTimeMillis() < deadline) {
+                String line = sfReader.readLine();
+                if (line == null) {
+                    stockfishReady = false;
+                    return null;
+                }
+                if (line.startsWith("bestmove")) {
+                    String[] parts = line.trim().split("\\s+");
+                    if (parts.length >= 2 && !"(none)".equals(parts[1])) {
+                        Move matched = findLegalMoveByUci(parts[1], allLegalMoves);
+                        if (matched != null) return matched;
+                    }
+                    return null;
+                }
+            }
+            sendUciCommand("stop");
+        } catch (Exception e) {
+            stockfishReady = false;
+        }
+        return null;
+    }
+
+    private Move findLegalMoveByUci(String uci, List<Move> legalMoves) {
+        if (uci == null || uci.length() < 4) return null;
+        String target = uci.toLowerCase(Locale.US);
+        for (Move m : legalMoves) {
+            if (m.toString().toLowerCase(Locale.US).equals(target)) {
+                return m;
+            }
+        }
+        String prefix = target.substring(0, 4);
+        for (Move m : legalMoves) {
+            String ms = m.toString().toLowerCase(Locale.US);
+            if (ms.startsWith(prefix) && (m.getPromotion() == Piece.NONE || isQueenPromo(m))) {
+                return m;
+            }
+        }
+        return null;
+    }
+
+    private int[] searchAlphaBetaBestMove(
+            boolean forWhite, List<Move> legalMoves, List<Move> allowedMoves) {
         Board searchBoard = board.clone();
         searchBoard.setEnableEvents(false);
 
-        orderMoves(searchBoard, legalMoves);
+        List<Move> candidates = new ArrayList<>(allowedMoves);
+        orderMoves(searchBoard, candidates);
 
-        Move fallbackLegal = pickFirstNonExcluded(legalMoves, excludedMove);
-        Move bestCompletedMove = fallbackLegal;
-
+        Move bestCompletedMove = candidates.get(0);
         searchDeadlineMs = System.currentTimeMillis() + SEARCH_TIME_BUDGET_MS;
         searchAborted = false;
 
@@ -284,10 +490,7 @@ public class ChessEngine {
             int alpha = -INF;
             int beta = INF;
 
-            for (Move m : legalMoves) {
-                if (isExcludedMove(m, excludedMove) && legalMoves.size() > 1) {
-                    continue;
-                }
+            for (Move m : candidates) {
                 if (depth >= 3 && System.currentTimeMillis() >= searchDeadlineMs) {
                     searchAborted = true;
                     break;
@@ -321,24 +524,48 @@ public class ChessEngine {
             }
             if (depthBestMove != null) {
                 bestCompletedMove = depthBestMove;
-                // Move PV best move to front for next iteration
-                legalMoves.remove(bestCompletedMove);
-                legalMoves.add(0, bestCompletedMove);
+                candidates.remove(bestCompletedMove);
+                candidates.add(0, bestCompletedMove);
             }
         }
 
         if (bestCompletedMove == null || !legalMoves.contains(bestCompletedMove)) {
-            bestCompletedMove = fallbackLegal;
+            bestCompletedMove = candidates.get(0);
         }
-        if (bestCompletedMove == null) {
-            return null;
-        }
+        return moveToCoords(bestCompletedMove);
+    }
 
+    private List<Move> filterAllowedMoves(List<Move> legalMoves, Set<String> blacklistedMoves) {
+        if (blacklistedMoves == null || blacklistedMoves.isEmpty()) {
+            return legalMoves;
+        }
+        List<Move> allowed = new ArrayList<>();
+        for (Move m : legalMoves) {
+            if (!blacklistedMoves.contains(moveToKey(m))) {
+                allowed.add(m);
+            }
+        }
+        return allowed.isEmpty() ? legalMoves : allowed;
+    }
+
+    public static String moveToKey(Move m) {
+        int fr = 7 - m.getFrom().getRank().ordinal();
+        int fc = m.getFrom().getFile().ordinal();
+        int tr = 7 - m.getTo().getRank().ordinal();
+        int tc = m.getTo().getFile().ordinal();
+        return fr + "" + fc + "-" + tr + "" + tc;
+    }
+
+    public static String coordsToKey(int fr, int fc, int tr, int tc) {
+        return fr + "" + fc + "-" + tr + "" + tc;
+    }
+
+    private static int[] moveToCoords(Move m) {
         return new int[]{
-                7 - bestCompletedMove.getFrom().getRank().ordinal(),
-                bestCompletedMove.getFrom().getFile().ordinal(),
-                7 - bestCompletedMove.getTo().getRank().ordinal(),
-                bestCompletedMove.getTo().getFile().ordinal()
+                7 - m.getFrom().getRank().ordinal(),
+                m.getFrom().getFile().ordinal(),
+                7 - m.getTo().getRank().ordinal(),
+                m.getTo().getFile().ordinal()
         };
     }
 
@@ -459,8 +686,8 @@ public class ChessEngine {
             Piece p = arr[idx];
             if (p == Piece.NONE) continue;
 
-            int rankIdx = idx >> 3; // 0 = RANK_1 .. 7 = RANK_8
-            int fileIdx = idx & 7;  // 0 = FILE_A .. 7 = FILE_H
+            int rankIdx = idx >> 3;
+            int fileIdx = idx & 7;
             boolean isWhite = (p.getPieceSide() == Side.WHITE);
             int pstRow = isWhite ? (7 - rankIdx) : rankIdx;
             PieceType type = p.getPieceType();
@@ -490,7 +717,6 @@ public class ChessEngine {
                     break;
             }
 
-            // Hanging / attacked high-value piece penalty
             if (type != PieceType.KING) {
                 Square sq = Square.squareAt(idx);
                 Side enemySide = isWhite ? Side.BLACK : Side.WHITE;
@@ -508,8 +734,6 @@ public class ChessEngine {
 
         if (whiteBishops >= 2) score += 30;
         if (blackBishops >= 2) score -= 30;
-
-        // Mobility / center pressure bonus
         score += kingShieldScore(b, Side.WHITE) - kingShieldScore(b, Side.BLACK);
         return score;
     }
@@ -550,23 +774,6 @@ public class ChessEngine {
     private boolean isQueenPromo(Move m) {
         Piece promo = m.getPromotion();
         return promo == Piece.WHITE_QUEEN || promo == Piece.BLACK_QUEEN;
-    }
-
-    private boolean isExcludedMove(Move m, int[] excludedMove) {
-        if (excludedMove == null || excludedMove.length < 4) return false;
-        int fr = 7 - m.getFrom().getRank().ordinal();
-        int fc = m.getFrom().getFile().ordinal();
-        int tr = 7 - m.getTo().getRank().ordinal();
-        int tc = m.getTo().getFile().ordinal();
-        return fr == excludedMove[0] && fc == excludedMove[1]
-                && tr == excludedMove[2] && tc == excludedMove[3];
-    }
-
-    private Move pickFirstNonExcluded(List<Move> moves, int[] excludedMove) {
-        for (Move m : moves) {
-            if (!isExcludedMove(m, excludedMove)) return m;
-        }
-        return moves.isEmpty() ? null : moves.get(0);
     }
 
     private static Square toSquare(int r, int c) {

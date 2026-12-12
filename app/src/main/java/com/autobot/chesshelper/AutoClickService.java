@@ -57,6 +57,18 @@ public class AutoClickService extends AccessibilityService {
         instance.dispatchGesture(builder.build(), null, null);
     }
 
+    public static void drag(float x1, float y1, float x2, float y2) {
+        if (instance == null || x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0) return;
+        Path path = new Path();
+        path.moveTo(x1, y1);
+        path.lineTo(x2, y2);
+        GestureDescription.StrokeDescription stroke =
+                new GestureDescription.StrokeDescription(path, 0, 280);
+        GestureDescription.Builder builder = new GestureDescription.Builder();
+        builder.addStroke(stroke);
+        instance.dispatchGesture(builder.build(), null, null);
+    }
+
     public static String getForegroundPackageName() {
         if (instance == null) return null;
         AccessibilityNodeInfo root = null;

@@ -24,11 +24,38 @@ jobs:
         with:
           packages: platform-tools
 
+      - name: Build Stockfish Android Binaries (arm64-v8a & armeabi-v7a)
+        run: |
+          set -e
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n1 || true)
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            sdkmanager "ndk;25.2.9519653"
+            NDK_DIR="$ANDROID_HOME/ndk/25.2.9519653"
+          fi
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "Using NDK toolchain: $TOOLCHAIN"
+
+          git clone --depth 1 --branch sf_11 https://github.com/official-stockfish/Stockfish.git /tmp/stockfish-src
+          SRCS="/tmp/stockfish-src/src/*.cpp /tmp/stockfish-src/src/syzygy/tbprobe.cpp"
+          COMMON_FLAGS="-std=c++11 -O3 -DNDEBUG -fno-exceptions -fPIE -pie -static-libstdc++ -latomic -Wno-deprecated-declarations -I/tmp/stockfish-src/src -I/tmp/stockfish-src/src/syzygy"
+
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
+          "$TOOLCHAIN/aarch64-linux-android26-clang++" $COMMON_FLAGS -DIS_64BIT $SRCS -o app/src/main/jniLibs/arm64-v8a/libstockfish.so
+          "$TOOLCHAIN/armv7a-linux-androideabi26-clang++" $COMMON_FLAGS -DNO_PREFETCH $SRCS -o app/src/main/jniLibs/armeabi-v7a/libstockfish.so
+          "$TOOLCHAIN/llvm-strip" app/src/main/jniLibs/arm64-v8a/libstockfish.so app/src/main/jniLibs/armeabi-v7a/libstockfish.so
+          ls -lh app/src/main/jniLibs/*/*
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
       - name: Build Debug APK
         run: ./gradlew assembleDebug
+
+      - name: Verify Stockfish in APK
+        run: unzip -l app/build/outputs/apk/debug/app-debug.apk | grep libstockfish.so
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
