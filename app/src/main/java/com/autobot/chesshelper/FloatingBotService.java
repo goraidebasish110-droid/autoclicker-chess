@@ -74,6 +74,7 @@ public class FloatingBotService extends Service {
     private long ourMoveTimestamp = 0L;
 
     private int[][] lastBoardAfterOurMove = null;
+    private Bitmap lastCapturedBmp = null;
     private final int[][] whiteTemplates = new int[7][TEMPLATE_SIZE];
     private final int[][] blackTemplates = new int[7][TEMPLATE_SIZE];
 
@@ -228,26 +229,41 @@ public class FloatingBotService extends Service {
     };
 
     private Bitmap captureScreenBitmap() {
-        if (imageReader == null) return null;
-        Image image = imageReader.acquireLatestImage();
-        if (image == null) return null;
-        Image.Plane[] planes = image.getPlanes();
-        ByteBuffer buffer = planes[0].getBuffer();
-        int pixelStride = planes[0].getPixelStride();
-        int rowStride = planes[0].getRowStride();
-        int rowPadding = rowStride - pixelStride * screenW;
-        Bitmap bitmap = Bitmap.createBitmap(
-                screenW + rowPadding / pixelStride, screenH, Bitmap.Config.ARGB_8888);
-        bitmap.copyPixelsFromBuffer(buffer);
-        image.close();
-        Bitmap cropped = Bitmap.createBitmap(bitmap, 0, 0, screenW, screenH);
-        if (cropped != bitmap) {
-            bitmap.recycle();
+        if (imageReader != null) {
+            Image image = imageReader.acquireLatestImage();
+            if (image != null) {
+                Image.Plane[] planes = image.getPlanes();
+                ByteBuffer buffer = planes[0].getBuffer();
+                int pixelStride = planes[0].getPixelStride();
+                int rowStride = planes[0].getRowStride();
+                int rowPadding = rowStride - pixelStride * screenW;
+                Bitmap bitmap = Bitmap.createBitmap(
+                        screenW + rowPadding / pixelStride, screenH, Bitmap.Config.ARGB_8888);
+                bitmap.copyPixelsFromBuffer(buffer);
+                image.close();
+                Bitmap cropped = Bitmap.createBitmap(bitmap, 0, 0, screenW, screenH);
+                if (cropped != bitmap) {
+                    bitmap.recycle();
+                }
+                if (lastCapturedBmp != null && !lastCapturedBmp.isRecycled()) {
+                    lastCapturedBmp.recycle();
+                }
+                lastCapturedBmp = cropped;
+                return lastCapturedBmp.copy(Bitmap.Config.ARGB_8888, false);
+            }
         }
-        return cropped;
+        if (lastCapturedBmp != null && !lastCapturedBmp.isRecycled()) {
+            return lastCapturedBmp.copy(Bitmap.Config.ARGB_8888, false);
+        }
+        return null;
     }
 
     private void processScreenFrame() {
+        if (!AutoClickService.isConnected()) {
+            tvState.setText("NO_ACC");
+            return;
+        }
+
         Bitmap bmp = captureScreenBitmap();
         if (bmp == null) return;
 
@@ -264,9 +280,9 @@ public class FloatingBotService extends Service {
             return;
         }
 
-        float[] bounds = detectBoardBounds(bmp);
-        if (bounds != null) {
+        if (isChessBoardVisible(bmp)) {
             inAdMode = false;
+            float[] bounds = detectBoardBounds(bmp);
             playBestChessMove(bmp, bounds);
             bmp.recycle();
             return;
@@ -283,6 +299,50 @@ public class FloatingBotService extends Service {
             closeRewardAd();
         }
         bmp.recycle();
+    }
+
+    private boolean isChessBoardVisible(Bitmap bmp) {
+        if (isGameOverPopupVisible(bmp)) return false;
+        int[] ys = {clampY((int) (screenH * 0.47f)), clampY((int) (screenH * 0.53f))};
+        for (int y : ys) {
+            if (isBoardRowVisible(bmp, y)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isBoardRowVisible(Bitmap bmp, int y) {
+        int warmWoodCount = 0;
+        boolean[] isLight = new boolean[8];
+        boolean[] isDarkSq = new boolean[8];
+        float[] lum = new float[8];
+
+        for (int c = 0; c < 8; c++) {
+            int x = clampX((int) (screenW * (0.08f + c * (0.84f / 7f))));
+            int col = bmp.getPixel(x, y);
+            int r = Color.red(col);
+            int g = Color.green(col);
+            int b = Color.blue(col);
+            if (r > 55 && r > b + 15) {
+                warmWoodCount++;
+            }
+            isLight[c] = r > 120;
+            isDarkSq[c] = r < 110;
+            lum[c] = 0.299f * r + 0.587f * g + 0.114f * b;
+        }
+
+        if (warmWoodCount < 6) return false;
+
+        int alternations = 0;
+        for (int c = 0; c < 7; c++) {
+            boolean tanBrownPair = (isLight[c] && isDarkSq[c + 1]) || (isDarkSq[c] && isLight[c + 1]);
+            boolean brightnessContrast = Math.abs(lum[c] - lum[c + 1]) >= 22f;
+            if (tanBrownPair || brightnessContrast) {
+                alternations++;
+            }
+        }
+        return alternations >= 4;
     }
 
     private boolean isGameOverPopupVisible(Bitmap bmp) {
@@ -457,7 +517,7 @@ public class FloatingBotService extends Service {
         int r = Color.red(col);
         int g = Color.green(col);
         int b = Color.blue(col);
-        return r > 70 && (r > g + 15) && (r > b + 30);
+        return r > 55 && (r > g + 10) && (r > b + 15);
     }
 
     private void closeRewardAd() {
@@ -540,6 +600,7 @@ public class FloatingBotService extends Service {
         final float toY = boardTop + (move[2] + 0.5f) * cellSize;
 
         isDispatchingMove = true;
+        tvState.setText(" MOVE " + move[0] + move[1] + "-" + move[2] + move[3] + " ");
         AutoClickService.tap(fromX, fromY);
         handler.postDelayed(new Runnable() {
             @Override
@@ -550,9 +611,8 @@ public class FloatingBotService extends Service {
                 isWaitingForOpponent = true;
                 ourMoveTimestamp = System.currentTimeMillis();
                 isDispatchingMove = false;
-                tvState.setText(" LEARNED|BLK ");
             }
-        }, 280);
+        }, 380);
     }
 
     private boolean hasOpponentMoved(int[][] expectedAfterOurMove, int[][] currentDetected) {
@@ -781,6 +841,10 @@ public class FloatingBotService extends Service {
         if (virtualDisplay != null) virtualDisplay.release();
         if (imageReader != null) imageReader.close();
         if (mediaProjection != null) mediaProjection.stop();
+        if (lastCapturedBmp != null && !lastCapturedBmp.isRecycled()) {
+            lastCapturedBmp.recycle();
+            lastCapturedBmp = null;
+        }
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
     }
 

@@ -38,7 +38,7 @@ public class AutoClickService extends AccessibilityService {
         Path path = new Path();
         path.moveTo(x, y);
         GestureDescription.StrokeDescription stroke =
-                new GestureDescription.StrokeDescription(path, 0, 60);
+                new GestureDescription.StrokeDescription(path, 0, 100);
         GestureDescription.Builder builder = new GestureDescription.Builder();
         builder.addStroke(stroke);
         instance.dispatchGesture(builder.build(), null, null);
