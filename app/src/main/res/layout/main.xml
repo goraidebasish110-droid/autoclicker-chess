@@ -1,50 +1,173 @@
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:orientation="vertical"
-    android:padding="20dp"
-    android:gravity="center_horizontal"
-    android:background="#121212">
+    android:background="#121212"
+    android:fillViewport="true">
 
-    <TextView
-        android:id="@+id/tv_title"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:text="Chess 24/7 Auto Bot"
-        android:textColor="#FFFFFF"
-        android:textSize="22sp"
-        android:textStyle="bold"
-        android:layout_marginBottom="24dp" />
-
-    <Button
-        android:id="@+id/btn_overlay_perm"
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="1. Grant Overlay Permission"
-        android:layout_marginBottom="12dp" />
+        android:orientation="vertical"
+        android:padding="20dp"
+        android:gravity="center_horizontal">
 
-    <Button
-        android:id="@+id/btn_access_perm"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="2. Enable Accessibility Service"
-        android:layout_marginBottom="12dp" />
+        <TextView
+            android:id="@+id/tv_title"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Chess 24/7 Auto Bot"
+            android:textColor="#FFFFFF"
+            android:textSize="22sp"
+            android:textStyle="bold"
+            android:layout_marginBottom="20dp" />
 
-    <Button
-        android:id="@+id/btn_start_bot"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="3. Start Screen Capture &amp; Bot"
-        android:backgroundTint="#2E7D32"
-        android:textColor="#FFFFFF"
-        android:layout_marginTop="8dp" />
+        <Button
+            android:id="@+id/btn_overlay_perm"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="1. Grant Overlay Permission"
+            android:textAllCaps="false"
+            android:backgroundTint="#616161"
+            android:textColor="#FFFFFF"
+            android:layout_marginBottom="10dp" />
 
-    <TextView
-        android:id="@+id/tv_status"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="Status: Ready (Android 8+)"
-        android:textColor="#BDBDBD"
-        android:textSize="14sp"
-        android:layout_marginTop="20dp" />
-</LinearLayout>
+        <Button
+            android:id="@+id/btn_access_perm"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="2. Enable Accessibility Service"
+            android:textAllCaps="false"
+            android:backgroundTint="#616161"
+            android:textColor="#FFFFFF"
+            android:layout_marginBottom="10dp" />
+
+        <Button
+            android:id="@+id/btn_start_bot"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="3. Start Screen Capture &amp; Bot"
+            android:textAllCaps="false"
+            android:backgroundTint="#616161"
+            android:textColor="#FFFFFF"
+            android:layout_marginTop="4dp" />
+
+        <TextView
+            android:id="@+id/tv_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Status: Ready (Android 8+)"
+            android:textColor="#BDBDBD"
+            android:textSize="14sp"
+            android:layout_marginTop="14dp"
+            android:layout_marginBottom="20dp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:background="#1E1E1E"
+            android:padding="16dp">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Move Delay Settings (ms)"
+                android:textColor="#FFFFFF"
+                android:textSize="16sp"
+                android:textStyle="bold"
+                android:layout_marginBottom="4dp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Random wait between tapping FROM and TO squares (200–10000 ms)"
+                android:textColor="#9E9E9E"
+                android:textSize="12sp"
+                android:layout_marginBottom="12dp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:layout_marginBottom="12dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical"
+                    android:layout_marginEnd="8dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Min Delay (ms)"
+                        android:textColor="#E0E0E0"
+                        android:textSize="13sp"
+                        android:layout_marginBottom="4dp" />
+
+                    <EditText
+                        android:id="@+id/et_min_delay_ms"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:hint="1000"
+                        android:inputType="number"
+                        android:maxLength="5"
+                        android:background="#2C2C2C"
+                        android:padding="10dp"
+                        android:textColor="#FFFFFF"
+                        android:textColorHint="#757575"
+                        android:textSize="15sp" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical"
+                    android:layout_marginStart="8dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Max Delay (ms)"
+                        android:textColor="#E0E0E0"
+                        android:textSize="13sp"
+                        android:layout_marginBottom="4dp" />
+
+                    <EditText
+                        android:id="@+id/et_max_delay_ms"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:hint="1500"
+                        android:inputType="number"
+                        android:maxLength="5"
+                        android:background="#2C2C2C"
+                        android:padding="10dp"
+                        android:textColor="#FFFFFF"
+                        android:textColorHint="#757575"
+                        android:textSize="15sp" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <Button
+                android:id="@+id/btn_save_settings"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Save Settings"
+                android:textAllCaps="false"
+                android:backgroundTint="#1565C0"
+                android:textColor="#FFFFFF" />
+
+            <TextView
+                android:id="@+id/tv_last_saved"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Not saved yet (default: 1000–1500 ms)"
+                android:textColor="#BDBDBD"
+                android:textSize="12sp"
+                android:layout_marginTop="10dp" />
+        </LinearLayout>
+
+    </LinearLayout>
+</ScrollView>

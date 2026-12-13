@@ -44,6 +44,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -66,7 +67,6 @@ public class FloatingBotService extends Service {
     private static final float BOARD_TILT_COS15 = 0.965926f;      // cos(15 deg) vertical foreshortening
     private static final float BOARD_CENTER_Y_SHIFT = -0.00228f;  // -2.463 / 1080.0 (surface z1=-6.4607)
     private static final long TAP_HIGHLIGHT_CHECK_DELAY_MS = 180L;
-    private static final long TAP_SECOND_STEP_DELAY_MS = 140L;
     private static final long POST_MOVE_SETTLE_MS = 550L;         // 250ms MovePieceRoutine + 500ms SetTurnDelayCR
 
     private static final int TEMPLATE_DIM = 20;
@@ -102,9 +102,10 @@ public class FloatingBotService extends Service {
     private int screenW, screenH, screenDpi;
     private volatile boolean isBotRunning = false;
     private volatile boolean isProcessingFrame = false;
-    private volatile boolean isDispatchingMove = false;
+    private volatile boolean isExecutingMove = false;
     private volatile boolean playAsWhite = true;
     private volatile boolean ponderCancelled = false;
+    private final Random random = new Random();
 
     private boolean inAdMode = false;
     private boolean isWaitingForOpponent = false;
@@ -429,7 +430,7 @@ public class FloatingBotService extends Service {
         chessEngine.resetBoard();
         gameInitialized = false;
         isWaitingForOpponent = false;
-        isDispatchingMove = false;
+        isExecutingMove = false;
         occupancyBeforeOurMove = null;
         lastAttemptedMove = null;
         failedMoveKey = null;
@@ -491,7 +492,7 @@ public class FloatingBotService extends Service {
         @Override
         public void run() {
             if (!isBotRunning) return;
-            if (!isProcessingFrame && !isDispatchingMove) {
+            if (!isProcessingFrame && !isExecutingMove) {
                 isProcessingFrame = true;
                 botExecutor.execute(new Runnable() {
                     @Override
@@ -857,7 +858,7 @@ public class FloatingBotService extends Service {
     }
 
     private void playBestChessMove(Bitmap bmp) {
-        if (isDispatchingMove) return;
+        if (isExecutingMove) return;
 
         float[] grid = getEffectiveBoardGrid();
         final float boardLeft = grid[0];
@@ -1027,12 +1028,14 @@ public class FloatingBotService extends Service {
         final float toX = effLeft + (scrTc + 0.5f) * effCellW;
         final float toY = effTop + (scrTr + 0.5f) * effCellH;
 
+        final int randomDelayMs = getRandomTapDelayMs();
+
         occupancyBeforeOurMove = copyGrid(occEngine);
         lastAttemptedMove = move;
         if (!useDragFallback) {
             failedMoveKey = moveKey;
         }
-        isDispatchingMove = true;
+        isExecutingMove = true;
 
         String prefix = getEngineTag() + (usedPrecomputed ? " FAST " : (useDragFallback ? " DRAG " : " "));
         setStateText(" " + prefix + moveUci + " ");
@@ -1051,7 +1054,8 @@ public class FloatingBotService extends Service {
                     }, 250);
                 } else {
                     AutoClickService.tap(fromX, fromY);
-                    // Wait 180ms and verify BLUE selection highlight before completing tap-to-move
+                    // Wait 180ms to verify BLUE highlight, then wait remaining randomDelayMs before tapping TO
+                    final long checkDelayMs = Math.min(TAP_HIGHLIGHT_CHECK_DELAY_MS, randomDelayMs);
                     handler.postDelayed(new Runnable() {
                         @Override
                         public void run() {
@@ -1084,7 +1088,7 @@ public class FloatingBotService extends Service {
                                                 }
                                             } finally {
                                                 if (repairBmp != null) repairBmp.recycle();
-                                                isDispatchingMove = false;
+                                                isExecutingMove = false;
                                             }
                                         }
                                     });
@@ -1095,29 +1099,45 @@ public class FloatingBotService extends Service {
                                 if (!anyBlue) {
                                     // fromSquare was NOT selected -> re-tap fromSquare once with 150ms hold
                                     AutoClickService.tapHold(fromX, fromY, 150);
+                                    long retryDelayMs = Math.max(250L, randomDelayMs - checkDelayMs);
                                     handler.postDelayed(new Runnable() {
                                         @Override
                                         public void run() {
                                             AutoClickService.tap(toX, toY);
                                             onOurMoveDispatched(move);
                                         }
-                                    }, 250);
+                                    }, retryDelayMs);
                                     return;
                                 }
                             }
 
+                            long remainingDelayMs = Math.max(0L, randomDelayMs - checkDelayMs);
                             handler.postDelayed(new Runnable() {
                                 @Override
                                 public void run() {
                                     AutoClickService.tap(toX, toY);
                                     onOurMoveDispatched(move);
                                 }
-                            }, TAP_SECOND_STEP_DELAY_MS);
+                            }, remainingDelayMs);
                         }
-                    }, TAP_HIGHLIGHT_CHECK_DELAY_MS);
+                    }, checkDelayMs);
                 }
             }
         });
+    }
+
+    private int getRandomTapDelayMs() {
+        SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS_SETTINGS, MODE_PRIVATE);
+        int minDelay = prefs.getInt(MainActivity.KEY_MIN_DELAY_MS, MainActivity.DEFAULT_MIN_DELAY_MS);
+        int maxDelay = prefs.getInt(MainActivity.KEY_MAX_DELAY_MS, MainActivity.DEFAULT_MAX_DELAY_MS);
+        minDelay = Math.max(MainActivity.MIN_ALLOWED_DELAY_MS,
+                Math.min(MainActivity.MAX_ALLOWED_DELAY_MS, minDelay));
+        maxDelay = Math.max(MainActivity.MIN_ALLOWED_DELAY_MS,
+                Math.min(MainActivity.MAX_ALLOWED_DELAY_MS, maxDelay));
+        if (maxDelay < minDelay) {
+            maxDelay = minDelay;
+        }
+        return minDelay + random.nextInt(maxDelay - minDelay + 1);
     }
 
     private void onOurMoveDispatched(final int[] move) {
@@ -1130,7 +1150,7 @@ public class FloatingBotService extends Service {
             @Override
             public void run() {
                 ourMoveTimestamp = System.currentTimeMillis();
-                isDispatchingMove = false;
+                isExecutingMove = false;
             }
         }, POST_MOVE_SETTLE_MS);
     }

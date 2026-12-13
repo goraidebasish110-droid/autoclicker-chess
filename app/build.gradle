@@ -9,13 +9,26 @@ android {
     defaultConfig {
         applicationId "com.autobot.chesshelper"
         minSdk 26
-        targetSdk 28
-        versionCode 1
+        targetSdk 33
+        versionCode((System.getenv("GITHUB_RUN_NUMBER")?.toInteger() ?: 1) + 10)
         versionName "1.0"
     }
 
+    signingConfigs {
+        persistent {
+            storeFile file("chessbot-signing.jks")
+            storePassword "chessbot123"
+            keyAlias "chessbot"
+            keyPassword "chessbot123"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig signingConfigs.persistent
+        }
         release {
+            signingConfig signingConfigs.persistent
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
