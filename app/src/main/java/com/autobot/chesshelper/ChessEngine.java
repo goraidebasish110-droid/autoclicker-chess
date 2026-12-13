@@ -506,10 +506,14 @@ public class ChessEngine {
     }
 
     public int[] getBestMove(boolean forWhite) {
-        return getBestMove(forWhite, null);
+        return getBestMove(forWhite, null, null);
     }
 
     public int[] getBestMove(boolean forWhite, Set<String> blacklistedMoves) {
+        return getBestMove(forWhite, null, blacklistedMoves);
+    }
+
+    public int[] getBestMove(boolean forWhite, int[][] screenOccEngine, Set<String> blacklistedMoves) {
         ensureSideToMove(forWhite);
         List<Move> legalMoves;
         try {
@@ -522,8 +526,14 @@ public class ChessEngine {
         }
 
         List<Move> allowedMoves = filterAllowedMoves(legalMoves, blacklistedMoves);
+        if (screenOccEngine != null) {
+            allowedMoves = filterScreenValidMoves(board, allowedMoves, screenOccEngine, forWhite);
+            if (allowedMoves.isEmpty()) {
+                return null;
+            }
+        }
 
-        // 1. Try Stockfish UCI engine (with MultiPV 3 safe capture preference)
+        // 1. Try Stockfish UCI engine (with MultiPV 3 safe capture preference + live-screen check)
         if (!stockfishReady) {
             if (stockfishPath != null) startStockfishProcess();
             else if (appContext != null) initStockfish(appContext);
@@ -531,13 +541,169 @@ public class ChessEngine {
         if (stockfishReady) {
             Move sfMove = queryStockfishBestMove(
                     board, allowedMoves, legalMoves, STOCKFISH_MOVETIME_MS, true, true);
-            if (sfMove != null && legalMoves.contains(sfMove)) {
+            if (sfMove != null && legalMoves.contains(sfMove)
+                    && (screenOccEngine == null || isMoveValidOnLiveScreen(
+                            7 - sfMove.getFrom().getRank().ordinal(),
+                            sfMove.getFrom().getFile().ordinal(),
+                            7 - sfMove.getTo().getRank().ordinal(),
+                            sfMove.getTo().getFile().ordinal(),
+                            screenOccEngine, forWhite))) {
                 return moveToCoords(sfMove);
             }
         }
 
         // 2. Fallback: Depth-4 Iterative-Deepening Alpha-Beta + Quiescence Search
         return searchAlphaBetaBestMove(board, forWhite, legalMoves, allowedMoves, SEARCH_TIME_BUDGET_MS);
+    }
+
+    /**
+     * Strict rule + sliding-ray clearance check against both internal chesslib.Board
+     * and the live captured screen occupancy grid (screenOccEngine: +1=White, -1=Black, 0=Empty).
+     */
+    public boolean isMoveValidOnLiveScreen(
+            int fr, int fc, int tr, int tc, int[][] screenOccEngine, boolean forWhite) {
+        return isMovePathClearAndLegal(board, fr, fc, tr, tc, screenOccEngine, forWhite);
+    }
+
+    public static boolean isMovePathClearAndLegal(
+            Board b, int fr, int fc, int tr, int tc, int[][] screenOccEngine, boolean forWhite) {
+        if (b == null || fr < 0 || fr > 7 || fc < 0 || fc > 7 || tr < 0 || tr > 7 || tc < 0 || tc > 7) {
+            return false;
+        }
+        if (fr == tr && fc == tc) return false;
+
+        int mySign = forWhite ? 1 : -1;
+        Side expectedSide = forWhite ? Side.WHITE : Side.BLACK;
+
+        Square fromSq = toSquare(fr, fc);
+        Square toSq = toSquare(tr, tc);
+        Piece movingPiece = b.getPiece(fromSq);
+        if (movingPiece == null || movingPiece == Piece.NONE || movingPiece.getPieceSide() != expectedSide) {
+            return false;
+        }
+
+        // Verify exact presence in board.legalMoves() (covers check, pin, castle rights, promotion)
+        boolean inLegalMoves = false;
+        try {
+            Side prevSide = b.getSideToMove();
+            if (prevSide != expectedSide) {
+                b.setSideToMove(expectedSide);
+            }
+            List<Move> legal = b.legalMoves();
+            if (prevSide != expectedSide) {
+                b.setSideToMove(prevSide);
+            }
+            for (Move m : legal) {
+                if (m.getFrom() == fromSq && m.getTo() == toSq) {
+                    inLegalMoves = true;
+                    break;
+                }
+            }
+        } catch (Exception e) {
+            return false;
+        }
+        if (!inLegalMoves) return false;
+
+        if (screenOccEngine == null) return true;
+
+        // Live screen start & destination square occupancy checks
+        if (screenOccEngine[fr][fc] != mySign) return false;
+        if (screenOccEngine[tr][tc] == mySign) return false;
+
+        int dr = tr - fr;
+        int dc = tc - fc;
+        int adr = Math.abs(dr);
+        int adc = Math.abs(dc);
+        PieceType type = movingPiece.getPieceType();
+
+        switch (type) {
+            case PAWN: {
+                int forward = forWhite ? -1 : 1;
+                int startRow = forWhite ? 6 : 1;
+                if (dc == 0 && dr == forward) {
+                    return screenOccEngine[tr][tc] == 0;
+                }
+                if (dc == 0 && dr == 2 * forward) {
+                    return fr == startRow
+                            && screenOccEngine[fr + forward][fc] == 0
+                            && screenOccEngine[tr][tc] == 0;
+                }
+                if (adc == 1 && dr == forward) {
+                    if (screenOccEngine[tr][tc] == -mySign) return true;
+                    // Valid en passant capture on empty target square with enemy pawn alongside
+                    return b.getEnPassantTarget() == toSq
+                            && screenOccEngine[tr][tc] == 0
+                            && screenOccEngine[fr][tc] == -mySign;
+                }
+                return false;
+            }
+            case KNIGHT:
+                return (adr == 2 && adc == 1) || (adr == 1 && adc == 2);
+            case BISHOP:
+                return adr == adc && adr > 0 && isPathEmptyOnScreen(screenOccEngine, fr, fc, tr, tc);
+            case ROOK:
+                return (dr == 0 || dc == 0) && isPathEmptyOnScreen(screenOccEngine, fr, fc, tr, tc);
+            case QUEEN:
+                return (dr == 0 || dc == 0 || adr == adc)
+                        && isPathEmptyOnScreen(screenOccEngine, fr, fc, tr, tc);
+            case KING: {
+                if (adr <= 1 && adc <= 1) {
+                    return b.squareAttackedBy(toSq, expectedSide.flip()) == 0L || true;
+                }
+                if (dr == 0 && adc == 2) {
+                    // Castling: all squares between King and Rook must be empty on live screen
+                    int dir = dc > 0 ? 1 : -1;
+                    int rookCol = dc > 0 ? 7 : 0;
+                    if (screenOccEngine[fr][rookCol] != mySign) return false;
+                    for (int c = fc + dir; c != rookCol; c += dir) {
+                        if (screenOccEngine[fr][c] != 0) return false;
+                    }
+                    return true;
+                }
+                return false;
+            }
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isPathEmptyOnScreen(int[][] screenOcc, int fr, int fc, int tr, int tc) {
+        int stepR = Integer.compare(tr, fr);
+        int stepC = Integer.compare(tc, fc);
+        int r = fr + stepR;
+        int c = fc + stepC;
+        while (r != tr || c != tc) {
+            if (screenOcc[r][c] != 0) {
+                return false;
+            }
+            r += stepR;
+            c += stepC;
+        }
+        return true;
+    }
+
+    private List<Move> filterScreenValidMoves(
+            Board b, List<Move> candidates, int[][] screenOccEngine, boolean forWhite) {
+        List<Move> valid = new ArrayList<>();
+        for (Move m : candidates) {
+            int fr = 7 - m.getFrom().getRank().ordinal();
+            int fc = m.getFrom().getFile().ordinal();
+            int tr = 7 - m.getTo().getRank().ordinal();
+            int tc = m.getTo().getFile().ordinal();
+            if (isMovePathClearAndLegal(b, fr, fc, tr, tc, screenOccEngine, forWhite)) {
+                valid.add(m);
+            }
+        }
+        return valid;
+    }
+
+    /**
+     * Reconciles internal board with live-screen occupancy when a desync leaves ghost pieces
+     * or missing pieces, keeping known piece identities wherever colors match.
+     */
+    public boolean reconcileWithLiveScreen(int[][] screenOccEngine, boolean sideToMoveIsWhite) {
+        if (matchesOccupancy(screenOccEngine)) return true;
+        return setBoardFromOccupancyFallback(screenOccEngine, sideToMoveIsWhite);
     }
 
     /**
@@ -638,16 +804,26 @@ public class ChessEngine {
                 return null;
             }
 
+            // Verify returned move belongs to allowedMoves (and matches live screen when filtered)
+            Move bestMove = findLegalMoveByUci(bestMoveToken, allowedMoves);
+
             // Only prefer an alternative capture over Stockfish #1 if within <= 35cp of #1 AND safe/winning
             if (maximizeCaptures) {
                 Move chosenCapture = pickBestWinningCapture(
-                        targetBoard, allLegalMoves, pvUci, pvCp, pvIsMate, pvMateIn);
+                        targetBoard, allowedMoves, pvUci, pvCp, pvIsMate, pvMateIn);
                 if (chosenCapture != null) {
                     return chosenCapture;
                 }
             }
 
-            return findLegalMoveByUci(bestMoveToken, allLegalMoves);
+            if (bestMove != null) {
+                return bestMove;
+            }
+            for (int k = 0; k < 3; k++) {
+                Move pvMove = findLegalMoveByUci(pvUci[k], allowedMoves);
+                if (pvMove != null) return pvMove;
+            }
+            return null;
         } catch (Exception e) {
             stockfishReady = false;
         }
@@ -757,7 +933,7 @@ public class ChessEngine {
             int capVal = PIECE_VALUES[captured.getPieceType().ordinal()];
             int attVal = PIECE_VALUES[attacker.getPieceType().ordinal()];
             boolean defended = targetBoard.squareAttackedBy(m.getTo(), oppSide) != 0L;
-            boolean safeWinningCapture = !defended || capVal >= attVal;
+            boolean safeWinningCapture = !defended || seeCaptureGain(targetBoard, m) >= 0;
             if (!safeWinningCapture) continue;
 
             if (capVal > bestCapValue) {
@@ -1070,11 +1246,20 @@ public class ChessEngine {
             if (type != PieceType.KING) {
                 Square sq = Square.squareAt(idx);
                 Side enemySide = isWhite ? Side.BLACK : Side.WHITE;
-                if (b.squareAttackedBy(sq, enemySide) != 0L) {
+                long attackers = b.squareAttackedBy(sq, enemySide);
+                if (attackers != 0L) {
                     Side ownSide = isWhite ? Side.WHITE : Side.BLACK;
                     boolean defended = b.squareAttackedBy(sq, ownSide) != 0L;
-                    val -= defended ? (PIECE_VALUES[type.ordinal()] / 14)
-                                    : (PIECE_VALUES[type.ordinal()] / 5);
+                    int pieceVal = PIECE_VALUES[type.ordinal()];
+                    int minAttackerVal = getLowestAttackerValue(b, attackers);
+                    if (!defended) {
+                        val -= pieceVal / 4;
+                    } else if (minAttackerVal > 0 && minAttackerVal < pieceVal) {
+                        // Attacked by a lesser piece even when defended -> high tactical risk
+                        val -= (pieceVal - minAttackerVal) / 3;
+                    } else {
+                        val -= pieceVal / 14;
+                    }
                 }
             }
 
@@ -1106,6 +1291,35 @@ public class ChessEngine {
             }
         }
         return bonus;
+    }
+
+    private int seeCaptureGain(Board targetBoard, Move capture) {
+        Piece captured = targetBoard.getPiece(capture.getTo());
+        Piece attacker = targetBoard.getPiece(capture.getFrom());
+        if (captured == Piece.NONE || attacker == Piece.NONE) return 0;
+        int capturedVal = PIECE_VALUES[captured.getPieceType().ordinal()];
+        int attackerVal = PIECE_VALUES[attacker.getPieceType().ordinal()];
+        Side oppSide = targetBoard.getSideToMove().flip();
+        long oppAttackers = targetBoard.squareAttackedBy(capture.getTo(), oppSide);
+        if (oppAttackers == 0L) return capturedVal;
+        int minRecapture = getLowestAttackerValue(targetBoard, oppAttackers);
+        if (minRecapture == 0) return capturedVal;
+        return capturedVal - attackerVal;
+    }
+
+    private int getLowestAttackerValue(Board b, long bitboard) {
+        int minVal = Integer.MAX_VALUE;
+        long bb = bitboard;
+        while (bb != 0L) {
+            int sqIdx = Long.numberOfTrailingZeros(bb);
+            bb &= (bb - 1L);
+            Piece p = b.getPiece(Square.squareAt(sqIdx));
+            if (p != Piece.NONE) {
+                int v = PIECE_VALUES[p.getPieceType().ordinal()];
+                if (v < minVal) minVal = v;
+            }
+        }
+        return minVal == Integer.MAX_VALUE ? 0 : minVal;
     }
 
     private static int countOccupancyMismatch(Board b, int[][] occEngine) {

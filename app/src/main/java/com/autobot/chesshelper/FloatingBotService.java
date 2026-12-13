@@ -66,7 +66,7 @@ public class FloatingBotService extends Service {
     private static final float BOARD_WIDTH_RATIO = 0.95520f;      // 72.0 * 14.328 / 1080.0
     private static final float BOARD_TILT_COS15 = 0.965926f;      // cos(15 deg) vertical foreshortening
     private static final float BOARD_CENTER_Y_SHIFT = -0.00228f;  // -2.463 / 1080.0 (surface z1=-6.4607)
-    private static final long TAP_HIGHLIGHT_CHECK_DELAY_MS = 180L;
+    private static final long TAP_HIGHLIGHT_CHECK_DELAY_MS = 220L;
     private static final long POST_MOVE_SETTLE_MS = 550L;         // 250ms MovePieceRoutine + 500ms SetTurnDelayCR
 
     private static final int TEMPLATE_DIM = 20;
@@ -127,7 +127,7 @@ public class FloatingBotService extends Service {
     private int[][] occupancyBeforeOurMove = null;
     private int[] lastAttemptedMove = null;
     private String failedMoveKey = null;
-    private final Set<String> blacklistedMoves = new HashSet<>();
+    private final Set<String> blacklistedMoves = Collections.synchronizedSet(new HashSet<String>());
     private final ConcurrentHashMap<String, String> precomputedReplies = new ConcurrentHashMap<>();
     private int sameMoveRetryCount = 0;
 
@@ -984,27 +984,32 @@ public class FloatingBotService extends Service {
             cancelPondering();
         }
 
-        // 4. Instant pondered reply OR Depth-12 Stockfish (with AB Quiescence fallback)
+        // 4. Instant pondered reply OR Depth-12 Stockfish (validated strictly against live screen)
         int[] chosenMove = null;
         boolean usedPrecomputed = false;
         if (precomputedReplyUci != null && chessEngine.isMoveLegal(precomputedReplyUci, blacklistedMoves)) {
-            chosenMove = ChessEngine.uciToCoords(precomputedReplyUci);
-            if (chosenMove != null) {
+            int[] cand = ChessEngine.uciToCoords(precomputedReplyUci);
+            if (cand != null && chessEngine.isMoveValidOnLiveScreen(
+                    cand[0], cand[1], cand[2], cand[3], occEngine, playAsWhite)) {
+                chosenMove = cand;
                 usedPrecomputed = true;
             }
         }
         if (chosenMove == null) {
-            chosenMove = chessEngine.getBestMove(playAsWhite, blacklistedMoves);
+            chosenMove = chessEngine.getBestMove(playAsWhite, occEngine, blacklistedMoves);
         }
 
-        int expectedSign = playAsWhite ? 1 : -1;
-        if (chosenMove != null && occEngine[chosenMove[0]][chosenMove[1]] != expectedSign) {
+        if (chosenMove == null || !chessEngine.isMoveValidOnLiveScreen(
+                chosenMove[0], chosenMove[1], chosenMove[2], chosenMove[3], occEngine, playAsWhite)) {
+            // Desync with live screen: repair piece types & reconcile occupancy mismatches before retrying
             repairBoardFromTemplates(bmp, boardLeft, boardTop, cellW, cellH, occScreen);
-            chosenMove = chessEngine.getBestMove(playAsWhite, blacklistedMoves);
+            chessEngine.reconcileWithLiveScreen(occEngine, playAsWhite);
+            chosenMove = chessEngine.getBestMove(playAsWhite, occEngine, blacklistedMoves);
             usedPrecomputed = false;
         }
-        if (chosenMove == null) {
-            setStateText(" " + getEngineTag() + " NO_MOVE ");
+        if (chosenMove == null || !chessEngine.isMoveValidOnLiveScreen(
+                chosenMove[0], chosenMove[1], chosenMove[2], chosenMove[3], occEngine, playAsWhite)) {
+            setStateText(" " + getEngineTag() + " DESYNC ");
             return;
         }
 
@@ -1068,10 +1073,11 @@ public class FloatingBotService extends Service {
                                 boolean anyBlue = toBlue || otherBlue;
 
                                 if (!toBlue && otherBlue) {
-                                    // Board FEN out of sync: deselect and repair from 12 learned templates
+                                    // Game says move is illegal/blocked: cancel, blacklist moveKey, repair board
                                     checkBmp.recycle();
                                     Bitmap repairSrc = captureScreenBitmap();
                                     tapNeutralEmptySquareDirect(occScreen, effLeft, effTop, effCellW, effCellH);
+                                    blacklistedMoves.add(moveKey);
                                     cancelPondering();
                                     isWaitingForOpponent = false;
                                     lastAttemptedMove = null;
