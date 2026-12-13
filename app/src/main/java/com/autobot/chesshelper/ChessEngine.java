@@ -204,7 +204,7 @@ public class ChessEngine {
             }
             sendUciCommand("setoption name Threads value 2");
             sendUciCommand("setoption name Hash value 32");
-            sendUciCommand("setoption name MultiPV value 3");
+            sendUciCommand("setoption name MultiPV value 1");
             sendUciCommand("setoption name Skill Level value " + skillLevel);
             sendUciCommand("setoption name UCI_LimitStrength value false");
             sendUciCommand("isready");
@@ -309,6 +309,18 @@ public class ChessEngine {
     public void resetBoard() {
         board = new Board();
         board.setEnableEvents(false);
+    }
+
+    public boolean loadFromFen(String fen) {
+        try {
+            Board loaded = new Board();
+            loaded.setEnableEvents(false);
+            loaded.loadFromFen(fen);
+            board = loaded;
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     public Board getBoardClone() {
@@ -614,7 +626,7 @@ public class ChessEngine {
         }
         if (stockfishReady) {
             Move sfMove = queryStockfishBestMove(
-                    board, allowedMoves, legalMoves, STOCKFISH_MOVETIME_MS, true, true);
+                    board, allowedMoves, legalMoves, STOCKFISH_MOVETIME_MS, true, false);
             if (sfMove != null && legalMoves.contains(sfMove)
                     && (screenOccEngine == null || isMoveValidOnLiveScreen(
                             7 - sfMove.getFrom().getRank().ordinal(),
@@ -772,11 +784,10 @@ public class ChessEngine {
     }
 
     /**
-     * Reconciles internal board with live-screen occupancy when a desync leaves ghost pieces
-     * or missing pieces, keeping known piece identities wherever colors match, and checking
-     * whether a 2-ply pair from the current board cleanly reaches screenOccEngine.
+     * Checks whether a legal 2-ply move pair (m1 followed by m2) from the current board
+     * produces zero occupancy mismatches against screenOccEngine. Preserves all piece identities.
      */
-    public boolean reconcileWithLiveScreen(int[][] screenOccEngine, boolean sideToMoveIsWhite) {
+    public boolean reconcileTwoPlyOnly(int[][] screenOccEngine, boolean sideToMoveIsWhite) {
         if (matchesOccupancy(screenOccEngine)) {
             ensureSideToMove(sideToMoveIsWhite);
             return true;
@@ -798,6 +809,18 @@ public class ChessEngine {
                 probe.undoMove();
             }
         } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    /**
+     * Reconciles internal board with live-screen occupancy when a desync leaves ghost pieces
+     * or missing pieces, keeping known piece identities wherever colors match, and checking
+     * whether a 2-ply pair from the current board cleanly reaches screenOccEngine.
+     */
+    public boolean reconcileWithLiveScreen(int[][] screenOccEngine, boolean sideToMoveIsWhite) {
+        if (reconcileTwoPlyOnly(screenOccEngine, sideToMoveIsWhite)) {
+            return true;
         }
         return setBoardFromOccupancyFallback(screenOccEngine, sideToMoveIsWhite);
     }
@@ -833,7 +856,7 @@ public class ChessEngine {
 
             if (stockfishReady) {
                 Move sfMove = queryStockfishBestMove(
-                        boardAfterOpp, legal, legal, STOCKFISH_PONDER_MOVETIME_MS, false, true);
+                        boardAfterOpp, legal, legal, STOCKFISH_PONDER_MOVETIME_MS, false, false);
                 if (sfMove != null && legal.contains(sfMove)) {
                     return sfMove.toString().toLowerCase(Locale.US);
                 }
@@ -930,18 +953,8 @@ public class ChessEngine {
                 return null;
             }
 
-            // Verify returned move belongs to allowedMoves (and matches live screen when filtered)
+            // Always play Stockfish #1 objectively strongest move (no MultiPV capture override)
             Move bestMove = findLegalMoveByUci(bestMoveToken, allowedMoves);
-
-            // Only prefer an alternative capture over Stockfish #1 if within <= 35cp of #1 AND safe/winning
-            if (maximizeCaptures) {
-                Move chosenCapture = pickBestWinningCapture(
-                        targetBoard, allowedMoves, pvUci, pvCp, pvIsMate, pvMateIn);
-                if (chosenCapture != null) {
-                    return chosenCapture;
-                }
-            }
-
             if (bestMove != null) {
                 return bestMove;
             }
@@ -1017,57 +1030,6 @@ public class ChessEngine {
                 pvCp[idx] = scoreVal;
             }
         }
-    }
-
-    /**
-     * Never sacrifices material or loses evaluation: only prefers an alternative capture
-     * over Stockfish #1 when altScore >= bestScore - 35 and the capture is safe/winning.
-     */
-    private Move pickBestWinningCapture(
-            Board targetBoard,
-            List<Move> legalMoves,
-            String[] pvUci,
-            int[] pvCp,
-            boolean[] pvIsMate,
-            int[] pvMateIn) {
-        if (pvUci[0] == null) return null;
-        if (pvIsMate[0] && pvMateIn[0] > 0) {
-            return null; // Never skip a forced checkmate unless #1 itself is best
-        }
-        int bestScore = pvCp[0];
-        if (bestScore < 150) return null;
-
-        // If #1 itself is already a capture, just play #1
-        Move pv0Move = findLegalMoveByUci(pvUci[0], legalMoves);
-        if (pv0Move != null && targetBoard.getPiece(pv0Move.getTo()) != Piece.NONE) {
-            return pv0Move;
-        }
-
-        Side oppSide = targetBoard.getSideToMove().flip();
-        Move bestCap = null;
-        int bestCapValue = -1;
-        for (int k = 1; k < 3; k++) {
-            if (pvUci[k] == null || pvIsMate[k]) continue;
-            if (pvCp[k] < bestScore - 35) continue;
-
-            Move m = findLegalMoveByUci(pvUci[k], legalMoves);
-            if (m == null) continue;
-            Piece captured = targetBoard.getPiece(m.getTo());
-            Piece attacker = targetBoard.getPiece(m.getFrom());
-            if (captured == Piece.NONE || attacker == Piece.NONE) continue;
-
-            int capVal = PIECE_VALUES[captured.getPieceType().ordinal()];
-            int attVal = PIECE_VALUES[attacker.getPieceType().ordinal()];
-            boolean defended = targetBoard.squareAttackedBy(m.getTo(), oppSide) != 0L;
-            boolean safeWinningCapture = !defended || seeCaptureGain(targetBoard, m) >= 0;
-            if (!safeWinningCapture) continue;
-
-            if (capVal > bestCapValue) {
-                bestCapValue = capVal;
-                bestCap = m;
-            }
-        }
-        return bestCap;
     }
 
     private int countNonKingMaterial(Board b, Side side) {

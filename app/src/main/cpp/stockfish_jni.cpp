@@ -35,7 +35,7 @@ namespace {
         Search::clear();
         if (Options.count("Threads")) Options["Threads"] = std::string("2");
         if (Options.count("Hash")) Options["Hash"] = std::string("32");
-        if (Options.count("MultiPV")) Options["MultiPV"] = std::string("3");
+        if (Options.count("MultiPV")) Options["MultiPV"] = std::string("1");
         if (Options.count("Skill Level")) Options["Skill Level"] = std::string("20");
         if (Options.count("UCI_LimitStrength")) Options["UCI_LimitStrength"] = std::string("false");
         g_initialized = true;

@@ -24,6 +24,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Gravity;
@@ -44,7 +45,6 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -102,10 +102,10 @@ public class FloatingBotService extends Service {
     private int screenW, screenH, screenDpi;
     private volatile boolean isBotRunning = false;
     private volatile boolean isProcessingFrame = false;
-    private volatile boolean isExecutingMove = false;
+    private volatile boolean moveInProgress = false;
     private volatile boolean playAsWhite = true;
     private volatile boolean ponderCancelled = false;
-    private final Random random = new Random();
+    private final StrictTapDelayGate tapDelayGate = new StrictTapDelayGate();
 
     private boolean inAdMode = false;
     private boolean isWaitingForOpponent = false;
@@ -433,7 +433,8 @@ public class FloatingBotService extends Service {
         chessEngine.resetBoard();
         gameInitialized = false;
         isWaitingForOpponent = false;
-        isExecutingMove = false;
+        moveInProgress = false;
+        tapDelayGate.reset();
         occupancyBeforeOurMove = null;
         lastAttemptedMove = null;
         failedMoveKey = null;
@@ -495,7 +496,7 @@ public class FloatingBotService extends Service {
         @Override
         public void run() {
             if (!isBotRunning) return;
-            if (!isProcessingFrame && !isExecutingMove) {
+            if (!isProcessingFrame && !moveInProgress) {
                 isProcessingFrame = true;
                 botExecutor.execute(new Runnable() {
                     @Override
@@ -559,10 +560,17 @@ public class FloatingBotService extends Service {
             final float sf = screenH / 2560f;
             final float replayX = screenW * 0.5f + 120f * sf;
             final float replayY = screenH * 0.625f;
-            handler.post(new Runnable() {
+            final int minDelayMs = getConfiguredDelaySettings()[0];
+            moveInProgress = true;
+            dispatchGatedTap(replayX, replayY, 90, minDelayMs, new Runnable() {
                 @Override
                 public void run() {
-                    AutoClickService.tap(replayX, replayY);
+                    handler.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            moveInProgress = false;
+                        }
+                    }, Math.max(POST_MOVE_SETTLE_MS, minDelayMs));
                 }
             });
             lastAdCloseCheckTime = System.currentTimeMillis();
@@ -841,7 +849,7 @@ public class FloatingBotService extends Service {
     }
 
     private void playBestChessMove(Bitmap bmp) {
-        if (isExecutingMove) return;
+        if (moveInProgress) return;
 
         float[] grid = getEffectiveBoardGrid();
         final float boardLeft = grid[0];
@@ -914,12 +922,26 @@ public class FloatingBotService extends Service {
 
                 if (sameMoveRetryCount >= 2) {
                     blacklistedMoves.add(attemptedKey);
-                    tapNeutralEmptySquare(occScreen, boardLeft, boardTop, cellW, cellH);
+                    final int[] delayCfg = getConfiguredDelaySettings();
+                    final float[] neutralPt = findNeutralEmptySquareCoords(
+                            occScreen, boardLeft, boardTop, cellW, cellH);
+                    moveInProgress = true;
                     sameMoveRetryCount = 0;
                     failedMoveKey = null;
                     lastAttemptedMove = null;
                     occupancyBeforeOurMove = null;
                     setStateText(" " + getEngineTag() + " SKIP " + attemptedKey + " ");
+                    dispatchGatedTap(neutralPt[0], neutralPt[1], 90, delayCfg[0], new Runnable() {
+                        @Override
+                        public void run() {
+                            handler.postDelayed(new Runnable() {
+                                @Override
+                                public void run() {
+                                    moveInProgress = false;
+                                }
+                            }, delayCfg[0]);
+                        }
+                    });
                     return;
                 }
             } else {
@@ -967,7 +989,32 @@ public class FloatingBotService extends Service {
             cancelPondering();
         }
 
-        // 4. Instant pondered reply OR Depth-12 Stockfish (validated strictly against live screen)
+        // 3b. STRICT 64-square Board-to-Screen FEN Sync Gate before querying Stockfish!
+        // Never send an out-of-sync FEN to Stockfish (prevents blind moves & missed mate threats).
+        if (!chessEngine.matchesOccupancy(occEngine)) {
+            String exactOpp = chessEngine.syncAndGetOpponentMove(
+                    occEngine, redEngine, !playAsWhite, 0);
+            if (exactOpp != null) {
+                precomputedReplyUci = precomputedReplies.get(exactOpp);
+            } else if (!chessEngine.reconcileTwoPlyOnly(occEngine, playAsWhite)) {
+                calibrateBoardFromBitmap(bmp);
+                grid = getEffectiveBoardGrid();
+                repairBoardFromTemplates(bmp, grid[0], grid[1], grid[2], grid[3], occScreen);
+                if (!chessEngine.matchesOccupancy(occEngine)) {
+                    chessEngine.setBoardFromOccupancyFallback(occEngine, playAsWhite);
+                }
+                precomputedReplyUci = null;
+            }
+            cancelPondering();
+        }
+        if (!chessEngine.matchesOccupancy(occEngine)) {
+            Log.w(TAG, "Board occupancy still mismatches screen after repair; skipping frame");
+            setStateText(" " + getEngineTag() + " SYNC_FIX ");
+            return;
+        }
+        chessEngine.ensureSideToMove(playAsWhite);
+
+        // 4. Instant pondered reply OR Stockfish #1 Grandmaster move (MultiPV=1, depth 12)
         int[] chosenMove = null;
         boolean usedPrecomputed = false;
         if (precomputedReplyUci != null && chessEngine.isMoveLegal(precomputedReplyUci, blacklistedMoves)) {
@@ -984,25 +1031,9 @@ public class FloatingBotService extends Service {
 
         if (chosenMove == null || !chessEngine.isMoveValidOnLiveScreen(
                 chosenMove[0], chosenMove[1], chosenMove[2], chosenMove[3], occEngine, playAsWhite)) {
-            // Auto-recover from DESYNC without stalling:
-            // 1) Try syncing opponent move with RED highlights + tolerance
-            chessEngine.syncAndGetOpponentMove(occEngine, redEngine, !playAsWhite, 1);
-            chosenMove = chessEngine.getBestMove(playAsWhite, occEngine, blacklistedMoves);
-            usedPrecomputed = false;
-        }
-        if (chosenMove == null || !chessEngine.isMoveValidOnLiveScreen(
-                chosenMove[0], chosenMove[1], chosenMove[2], chosenMove[3], occEngine, playAsWhite)) {
-            // 2) Reconcile 2-ply / occupancy mismatches & clear blacklist if needed
             if (!blacklistedMoves.isEmpty()) {
                 blacklistedMoves.clear();
             }
-            chessEngine.reconcileWithLiveScreen(occEngine, playAsWhite);
-            chosenMove = chessEngine.getBestMove(playAsWhite, occEngine, blacklistedMoves);
-            usedPrecomputed = false;
-        }
-        if (chosenMove == null || !chessEngine.isMoveValidOnLiveScreen(
-                chosenMove[0], chosenMove[1], chosenMove[2], chosenMove[3], occEngine, playAsWhite)) {
-            // 3) Re-calibrate board bounds & repair pieces from templates, then reconcile cleanly
             calibrateBoardFromBitmap(bmp);
             grid = getEffectiveBoardGrid();
             repairBoardFromTemplates(bmp, grid[0], grid[1], grid[2], grid[3], occScreen);
@@ -1012,7 +1043,7 @@ public class FloatingBotService extends Service {
         }
         if (chosenMove == null || !chessEngine.isMoveValidOnLiveScreen(
                 chosenMove[0], chosenMove[1], chosenMove[2], chosenMove[3], occEngine, playAsWhite)) {
-            Log.w(TAG, "DESYNC unresolved after recovery attempts; skipping frame");
+            Log.w(TAG, "No screen-valid move resolved after full recovery; retrying next frame");
             setStateText(" " + getEngineTag() + " RETRY ");
             return;
         }
@@ -1037,132 +1068,178 @@ public class FloatingBotService extends Service {
         final float toX = effLeft + (scrTc + 0.5f) * effCellW;
         final float toY = effTop + (scrTr + 0.5f) * effCellH;
 
-        final int randomDelayMs = getRandomTapDelayMs();
+        final int[] delayCfg = getConfiguredDelaySettings();
+        final int minDelayMs = delayCfg[0];
+        final int randomDelayMs = tapDelayGate.computeRandomMoveDelayMs(delayCfg[0], delayCfg[1]);
 
         occupancyBeforeOurMove = copyGrid(occEngine);
         lastAttemptedMove = move;
         if (!useDragFallback) {
             failedMoveKey = moveKey;
         }
-        isExecutingMove = true;
+        moveInProgress = true;
 
         String prefix = getEngineTag() + (usedPrecomputed ? " FAST " : (useDragFallback ? " DRAG " : " "));
         setStateText(" " + prefix + moveUci + " ");
 
-        handler.post(new Runnable() {
+        if (useDragFallback) {
+            final float[] neutralPt = findNeutralEmptySquareCoords(
+                    occScreen, effLeft, effTop, effCellW, effCellH);
+            dispatchGatedTap(neutralPt[0], neutralPt[1], 90, minDelayMs, new Runnable() {
+                @Override
+                public void run() {
+                    dispatchGatedDrag(fromX, fromY, toX, toY, minDelayMs, new Runnable() {
+                        @Override
+                        public void run() {
+                            onOurMoveDispatched(move, minDelayMs);
+                        }
+                    });
+                }
+            });
+            return;
+        }
+
+        // Strict gated FROM tap -> full randomDelayMs -> TO tap (no tap ever < minDelayMs)
+        dispatchGatedTap(fromX, fromY, 90, minDelayMs, new Runnable() {
             @Override
             public void run() {
-                if (useDragFallback) {
-                    tapNeutralEmptySquareDirect(occScreen, effLeft, effTop, effCellW, effCellH);
-                    handler.postDelayed(new Runnable() {
-                        @Override
-                        public void run() {
-                            AutoClickService.drag(fromX, fromY, toX, toY);
-                            onOurMoveDispatched(move);
-                        }
-                    }, 250);
-                } else {
-                    AutoClickService.tap(fromX, fromY);
-                    // Wait 180ms to verify BLUE highlight, then wait remaining randomDelayMs before tapping TO
-                    final long checkDelayMs = Math.min(TAP_HIGHLIGHT_CHECK_DELAY_MS, randomDelayMs);
-                    handler.postDelayed(new Runnable() {
-                        @Override
-                        public void run() {
-                            Bitmap checkBmp = captureScreenBitmap();
-                            if (checkBmp != null) {
-                                boolean toBlue = hasBlueHighlight(
-                                        checkBmp, effLeft, effTop, effCellW, effCellH, scrTr, scrTc);
-                                boolean otherBlue = hasAnyOtherBlueHighlight(
-                                        checkBmp, effLeft, effTop, effCellW, effCellH, scrTr, scrTc);
-                                boolean anyBlue = toBlue || otherBlue;
+                final long fromFiredAtMs = tapDelayGate.getLastTapElapsedMs();
+                final long checkDelayMs = Math.min(TAP_HIGHLIGHT_CHECK_DELAY_MS, randomDelayMs);
+                handler.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        Bitmap checkBmp = captureScreenBitmap();
+                        if (checkBmp != null) {
+                            boolean toBlue = hasBlueHighlight(
+                                    checkBmp, effLeft, effTop, effCellW, effCellH, scrTr, scrTc);
+                            boolean otherBlue = hasAnyOtherBlueHighlight(
+                                    checkBmp, effLeft, effTop, effCellW, effCellH, scrTr, scrTc);
 
-                                if (!toBlue && otherBlue) {
-                                    // Game says move is illegal/blocked: cancel, blacklist moveKey, repair board
-                                    checkBmp.recycle();
-                                    Bitmap repairSrc = captureScreenBitmap();
-                                    tapNeutralEmptySquareDirect(occScreen, effLeft, effTop, effCellW, effCellH);
-                                    blacklistedMoves.add(moveKey);
-                                    cancelPondering();
-                                    isWaitingForOpponent = false;
-                                    lastAttemptedMove = null;
-                                    occupancyBeforeOurMove = null;
-                                    setStateText(" " + getEngineTag() + " RESYNC ");
-                                    final Bitmap repairBmp = repairSrc;
-                                    botExecutor.execute(new Runnable() {
-                                        @Override
-                                        public void run() {
-                                            try {
-                                                if (repairBmp != null) {
-                                                    repairBoardFromFreshBitmap(
-                                                            repairBmp, effLeft, effTop, effCellW, effCellH);
-                                                }
-                                            } finally {
-                                                if (repairBmp != null) repairBmp.recycle();
-                                                isExecutingMove = false;
-                                            }
-                                        }
-                                    });
-                                    return;
-                                }
+                            if (!toBlue && otherBlue) {
+                                // Game says move is illegal/blocked: wait >= minDelayMs, deselect, blacklist & repair
                                 checkBmp.recycle();
+                                final Bitmap repairBmp = captureScreenBitmap();
+                                final float[] neutralPt = findNeutralEmptySquareCoords(
+                                        occScreen, effLeft, effTop, effCellW, effCellH);
+                                blacklistedMoves.add(moveKey);
+                                cancelPondering();
+                                isWaitingForOpponent = false;
+                                lastAttemptedMove = null;
+                                occupancyBeforeOurMove = null;
+                                setStateText(" " + getEngineTag() + " RESYNC ");
 
-                                if (!anyBlue) {
-                                    // fromSquare was NOT selected -> re-tap fromSquare once with 150ms hold
-                                    AutoClickService.tapHold(fromX, fromY, 150);
-                                    long retryDelayMs = Math.max(250L, randomDelayMs - checkDelayMs);
-                                    handler.postDelayed(new Runnable() {
-                                        @Override
-                                        public void run() {
-                                            AutoClickService.tap(toX, toY);
-                                            onOurMoveDispatched(move);
-                                        }
-                                    }, retryDelayMs);
-                                    return;
-                                }
+                                dispatchGatedTap(neutralPt[0], neutralPt[1], 90, minDelayMs, new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        botExecutor.execute(new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                try {
+                                                    if (repairBmp != null) {
+                                                        repairBoardFromFreshBitmap(
+                                                                repairBmp, effLeft, effTop, effCellW, effCellH);
+                                                    }
+                                                } finally {
+                                                    if (repairBmp != null) repairBmp.recycle();
+                                                    handler.postDelayed(new Runnable() {
+                                                        @Override
+                                                        public void run() {
+                                                            moveInProgress = false;
+                                                        }
+                                                    }, minDelayMs);
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                                return;
                             }
-
-                            long remainingDelayMs = Math.max(0L, randomDelayMs - checkDelayMs);
-                            handler.postDelayed(new Runnable() {
-                                @Override
-                                public void run() {
-                                    AutoClickService.tap(toX, toY);
-                                    onOurMoveDispatched(move);
-                                }
-                            }, remainingDelayMs);
+                            checkBmp.recycle();
                         }
-                    }, checkDelayMs);
-                }
+
+                        long elapsedSinceFrom = SystemClock.elapsedRealtime() - fromFiredAtMs;
+                        long remainingDelayMs = Math.max(0L, randomDelayMs - elapsedSinceFrom);
+                        handler.postDelayed(new Runnable() {
+                            @Override
+                            public void run() {
+                                dispatchGatedTap(toX, toY, 90, minDelayMs, new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        onOurMoveDispatched(move, minDelayMs);
+                                    }
+                                });
+                            }
+                        }, remainingDelayMs);
+                    }
+                }, checkDelayMs);
             }
         });
     }
 
-    private int getRandomTapDelayMs() {
-        SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS_SETTINGS, MODE_PRIVATE);
-        int minDelay = prefs.getInt(MainActivity.KEY_MIN_DELAY_MS, MainActivity.DEFAULT_MIN_DELAY_MS);
-        int maxDelay = prefs.getInt(MainActivity.KEY_MAX_DELAY_MS, MainActivity.DEFAULT_MAX_DELAY_MS);
-        minDelay = Math.max(MainActivity.MIN_ALLOWED_DELAY_MS,
-                Math.min(MainActivity.MAX_ALLOWED_DELAY_MS, minDelay));
-        maxDelay = Math.max(MainActivity.MIN_ALLOWED_DELAY_MS,
-                Math.min(MainActivity.MAX_ALLOWED_DELAY_MS, maxDelay));
-        if (maxDelay < minDelay) {
-            maxDelay = minDelay;
-        }
-        return minDelay + random.nextInt(maxDelay - minDelay + 1);
+    private void dispatchGatedTap(
+            final float x, final float y, final long durationMs, final int minDelayMs, final Runnable onFired) {
+        long waitMs = tapDelayGate.getRequiredWaitMs(SystemClock.elapsedRealtime(), minDelayMs);
+        handler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                long extraWait = tapDelayGate.getRequiredWaitMs(SystemClock.elapsedRealtime(), minDelayMs);
+                if (extraWait > 0L) {
+                    dispatchGatedTap(x, y, durationMs, minDelayMs, onFired);
+                    return;
+                }
+                tapDelayGate.recordTap(SystemClock.elapsedRealtime());
+                AutoClickService.tapHold(x, y, durationMs);
+                if (onFired != null) {
+                    onFired.run();
+                }
+            }
+        }, waitMs);
     }
 
-    private void onOurMoveDispatched(final int[] move) {
+    private void dispatchGatedDrag(
+            final float x1, final float y1, final float x2, final float y2,
+            final int minDelayMs, final Runnable onFired) {
+        long waitMs = tapDelayGate.getRequiredWaitMs(SystemClock.elapsedRealtime(), minDelayMs);
+        handler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                long extraWait = tapDelayGate.getRequiredWaitMs(SystemClock.elapsedRealtime(), minDelayMs);
+                if (extraWait > 0L) {
+                    dispatchGatedDrag(x1, y1, x2, y2, minDelayMs, onFired);
+                    return;
+                }
+                tapDelayGate.recordTap(SystemClock.elapsedRealtime());
+                AutoClickService.drag(x1, y1, x2, y2);
+                if (onFired != null) {
+                    onFired.run();
+                }
+            }
+        }, waitMs);
+    }
+
+    private int[] getConfiguredDelaySettings() {
+        SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS_SETTINGS, MODE_PRIVATE);
+        int minDelay = StrictTapDelayGate.clampMinDelay(
+                prefs.getInt(MainActivity.KEY_MIN_DELAY_MS, MainActivity.DEFAULT_MIN_DELAY_MS));
+        int maxDelay = StrictTapDelayGate.clampMaxDelay(
+                minDelay, prefs.getInt(MainActivity.KEY_MAX_DELAY_MS, MainActivity.DEFAULT_MAX_DELAY_MS));
+        return new int[]{minDelay, maxDelay};
+    }
+
+    private void onOurMoveDispatched(final int[] move, final int minDelayMs) {
         chessEngine.applyMove(move[0], move[1], move[2], move[3]);
         isWaitingForOpponent = true;
         ourMoveTimestamp = System.currentTimeMillis();
         startPonderingReplies(chessEngine.getBoardClone(), playAsWhite);
-        // Wait for MovePieceRoutine (250ms lerp) + SetTurnDelayCR (500ms) before polling screen
+        // Hold moveInProgress until both animation settle (550ms) and minDelayMs cooldown finish
+        long lockHoldMs = Math.max(POST_MOVE_SETTLE_MS, minDelayMs);
         handler.postDelayed(new Runnable() {
             @Override
             public void run() {
                 ourMoveTimestamp = System.currentTimeMillis();
-                isExecutingMove = false;
+                moveInProgress = false;
             }
-        }, POST_MOVE_SETTLE_MS);
+        }, lockHoldMs);
     }
 
     private void startPonderingReplies(final Board postMoveBoard, final boolean ourSideWhite) {
