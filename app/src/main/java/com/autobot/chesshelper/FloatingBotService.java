@@ -56,10 +56,18 @@ public class FloatingBotService extends Service {
     private static final String CALIB_PREFS = "ChessBotCalib";
 
     private static final long AD_CHECK_INTERVAL_MS = 120000L; // 2 minutes
-    private static final long LOOP_INTERVAL_MS = 1200L;
+    private static final long LOOP_INTERVAL_MS = 800L;
     private static final long SYNC_TIMEOUT_MS = 3000L;
     private static final long REDIRECT_RECOVERY_COOLDOWN_MS = 4000L;
     private static final long CAL_DOTS_DURATION_MS = 5000L;
+
+    // Exact orthographic CanvasBoard -> Board (Mesh[471], 15 deg X tilt) ratios from com.winrgames.chess
+    private static final float BOARD_WIDTH_RATIO = 0.95520f;      // 72.0 * 14.328 / 1080.0
+    private static final float BOARD_TILT_COS15 = 0.965926f;      // cos(15 deg) vertical foreshortening
+    private static final float BOARD_CENTER_Y_SHIFT = -0.00228f;  // -2.463 / 1080.0 (surface z1=-6.4607)
+    private static final long TAP_HIGHLIGHT_CHECK_DELAY_MS = 180L;
+    private static final long TAP_SECOND_STEP_DELAY_MS = 140L;
+    private static final long POST_MOVE_SETTLE_MS = 550L;         // 250ms MovePieceRoutine + 500ms SetTurnDelayCR
 
     private static final int TEMPLATE_DIM = 20;
     private static final int TEMPLATE_SIZE = TEMPLATE_DIM * TEMPLATE_DIM;
@@ -165,10 +173,10 @@ public class FloatingBotService extends Service {
         screenH = metrics.heightPixels;
         screenDpi = metrics.densityDpi;
 
-        calBaseWidth = screenW * 0.944f;
-        calBaseHeight = calBaseWidth;
-        calBaseLeft = (screenW - calBaseWidth) / 2f;
-        calBaseTop = (screenH - calBaseHeight) / 2f;
+        calBaseWidth = screenW * BOARD_WIDTH_RATIO;
+        calBaseHeight = calBaseWidth * BOARD_TILT_COS15;
+        calBaseLeft = (screenW - calBaseWidth) * 0.5f;
+        calBaseTop = (screenH * 0.5f + screenW * BOARD_CENTER_Y_SHIFT) - calBaseHeight * 0.5f;
 
         loadCalibFromPrefs();
         loadTemplatesFromPrefs();
@@ -544,10 +552,13 @@ public class FloatingBotService extends Service {
             inAdMode = false;
             resetBotTrackingState();
             setStateText(" POPUP ");
+            final float sf = screenH / 2560f;
+            final float replayX = screenW * 0.5f + 120f * sf;
+            final float replayY = screenH * 0.625f;
             handler.post(new Runnable() {
                 @Override
                 public void run() {
-                    AutoClickService.tap(screenW * 0.58f, screenH * 0.625f);
+                    AutoClickService.tap(replayX, replayY);
                 }
             });
             lastAdCloseCheckTime = System.currentTimeMillis();
@@ -615,10 +626,31 @@ public class FloatingBotService extends Service {
     }
 
     private boolean isGameOverPopupVisible(Bitmap bmp) {
-        int btnCenter = bmp.getPixel((int) (screenW * 0.58f), (int) (screenH * 0.625f));
-        int btnEdge = bmp.getPixel((int) (screenW * 0.54f), (int) (screenH * 0.625f));
-        int overlayBg = bmp.getPixel((int) (screenW * 0.50f), (int) (screenH * 0.44f));
-        return isBright(btnCenter, 200) && isDark(btnEdge, 45) && isDark(overlayBg, 70);
+        // UIGameCanvas: CanvasScaler 1440x2560 matchHeight=1.0 -> sf = screenH / 2560f
+        float sf = screenH / 2560f;
+        float replayX = screenW * 0.5f + 120f * sf;
+        float replayY = screenH * 0.625f;
+
+        // PopUpBackground (RGB 4,4,4) spans GameOverVariant (1000x1100 centered)
+        int leftMargin = bmp.getPixel(clampX((int) (screenW * 0.5f - 420f * sf)), clampY((int) (screenH * 0.5f)));
+        int rightMargin = bmp.getPixel(clampX((int) (screenW * 0.5f + 420f * sf)), clampY((int) (screenH * 0.5f)));
+        int btnBgEdge = bmp.getPixel(clampX((int) (replayX - 62f * sf)), clampY((int) replayY));
+        if (!isDark(leftMargin, 45) || !isDark(rightMargin, 45) || !isDark(btnBgEdge, 45)) {
+            return false;
+        }
+
+        // ButtonReplay circular Icon (RGB 255,255,255): check center & ring offsets
+        int iconOff = Math.max(2, (int) (18f * sf));
+        int[][] iconChecks = {
+                {0, 0}, {iconOff, 0}, {-iconOff, 0}, {0, -iconOff}, {0, iconOff}
+        };
+        for (int[] d : iconChecks) {
+            int p = bmp.getPixel(clampX((int) replayX + d[0]), clampY((int) replayY + d[1]));
+            if (isBright(p, 200)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean isChessBoardVisible(Bitmap bmp) {
@@ -666,22 +698,24 @@ public class FloatingBotService extends Service {
     }
 
     /**
-     * Scans the middle 4 columns vertically between screenH * 0.22f and screenH * 0.78f
-     * for the 8-row checkered luminance pattern (ignoring uniform wooden trays above/below),
-     * then derives exact boardLeft, boardTop, boardWidth, and boardHeight.
+     * Brackets the predicted 15-deg tilted orthographic board region, scans the middle 4 columns
+     * vertically for the 8-row checkered luminance pattern (ignoring wooden captured-piece trays),
+     * and refines exact boardLeft, boardTop, boardWidth, and boardHeight.
      */
     private void calibrateBoardFromBitmap(Bitmap bmp) {
-        int yMin = clampY((int) (screenH * 0.22f));
-        int yMax = clampY((int) (screenH * 0.78f));
+        float approxWidth = screenW * BOARD_WIDTH_RATIO;
+        float approxHeight = approxWidth * BOARD_TILT_COS15;
+        float approxLeft = (screenW - approxWidth) * 0.5f;
+        float approxTop = (screenH * 0.5f + screenW * BOARD_CENTER_Y_SHIFT) - approxHeight * 0.5f;
+        float approxCellW = approxWidth / 8f;
 
-        float approxSize = screenW * 0.944f;
-        float approxLeft = (screenW - approxSize) / 2f;
-        float approxCell = approxSize / 8f;
+        int yMin = clampY((int) (approxTop - screenH * 0.06f));
+        int yMax = clampY((int) (approxTop + approxHeight + screenH * 0.06f));
 
-        int x2 = clampX((int) (approxLeft + 2.18f * approxCell));
-        int x3 = clampX((int) (approxLeft + 3.18f * approxCell));
-        int x4 = clampX((int) (approxLeft + 4.18f * approxCell));
-        int x5 = clampX((int) (approxLeft + 5.18f * approxCell));
+        int x2 = clampX((int) (approxLeft + 2.18f * approxCellW));
+        int x3 = clampX((int) (approxLeft + 3.18f * approxCellW));
+        int x4 = clampX((int) (approxLeft + 4.18f * approxCellW));
+        int x5 = clampX((int) (approxLeft + 5.18f * approxCellW));
 
         List<Integer> rowTransitions = new ArrayList<>();
         int prevSign = 0;
@@ -765,12 +799,19 @@ public class FloatingBotService extends Service {
             }
         }
 
-        float cellW = approxCell;
+        float cellW = approxCellW;
         if (!cDiffs.isEmpty()) {
             Collections.sort(cDiffs);
             cellW = cDiffs.get(cDiffs.size() / 2);
         }
         float boardWidth = 8f * cellW;
+        // Enforce known 15-deg tilt aspect ratio if measured height drifts beyond 5%
+        if (Math.abs(boardHeight - boardWidth * BOARD_TILT_COS15) > boardWidth * 0.05f) {
+            float midY = boardTop + boardHeight * 0.5f;
+            boardHeight = boardWidth * BOARD_TILT_COS15;
+            boardTop = midY - boardHeight * 0.5f;
+            cellH = boardHeight / 8f;
+        }
         float boardLeft = (screenW - boardWidth) / 2f;
 
         if (colTransitions.size() >= 5) {
@@ -799,13 +840,15 @@ public class FloatingBotService extends Service {
     }
 
     /**
-     * Returns {finalLeft, finalTop, cellW, cellH} combining auto-calibration and saved offsets.
+     * Returns {finalLeft, finalTop, cellW, cellH} combining auto-calibration and saved offsets
+     * while preserving the 15-deg foreshortening aspect ratio.
      */
     private float[] getEffectiveBoardGrid() {
+        float aspect = calBaseWidth > 0f ? (calBaseHeight / calBaseWidth) : BOARD_TILT_COS15;
         float finalWidth = Math.max(screenW * 0.65f, calBaseWidth + sizeAdjustPx);
-        float finalHeight = Math.max(screenW * 0.65f, calBaseHeight + sizeAdjustPx);
-        float finalLeft = calBaseLeft - sizeAdjustPx / 2f;
-        float finalTop = calBaseTop + yOffsetPx - sizeAdjustPx / 2f;
+        float finalHeight = finalWidth * aspect;
+        float finalLeft = calBaseLeft - (finalWidth - calBaseWidth) * 0.5f;
+        float finalTop = calBaseTop + yOffsetPx - (finalHeight - calBaseHeight) * 0.5f;
         return new float[]{finalLeft, finalTop, finalWidth / 8f, finalHeight / 8f};
     }
 
@@ -1008,7 +1051,7 @@ public class FloatingBotService extends Service {
                     }, 250);
                 } else {
                     AutoClickService.tap(fromX, fromY);
-                    // Wait 250ms and verify BLUE selection highlight before completing 500ms tap
+                    // Wait 180ms and verify BLUE selection highlight before completing tap-to-move
                     handler.postDelayed(new Runnable() {
                         @Override
                         public void run() {
@@ -1058,7 +1101,7 @@ public class FloatingBotService extends Service {
                                             AutoClickService.tap(toX, toY);
                                             onOurMoveDispatched(move);
                                         }
-                                    }, 350);
+                                    }, 250);
                                     return;
                                 }
                             }
@@ -1069,20 +1112,27 @@ public class FloatingBotService extends Service {
                                     AutoClickService.tap(toX, toY);
                                     onOurMoveDispatched(move);
                                 }
-                            }, 250);
+                            }, TAP_SECOND_STEP_DELAY_MS);
                         }
-                    }, 250);
+                    }, TAP_HIGHLIGHT_CHECK_DELAY_MS);
                 }
             }
         });
     }
 
-    private void onOurMoveDispatched(int[] move) {
+    private void onOurMoveDispatched(final int[] move) {
         chessEngine.applyMove(move[0], move[1], move[2], move[3]);
         isWaitingForOpponent = true;
         ourMoveTimestamp = System.currentTimeMillis();
-        isDispatchingMove = false;
         startPonderingReplies(chessEngine.getBoardClone(), playAsWhite);
+        // Wait for MovePieceRoutine (250ms lerp) + SetTurnDelayCR (500ms) before polling screen
+        handler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                ourMoveTimestamp = System.currentTimeMillis();
+                isDispatchingMove = false;
+            }
+        }, POST_MOVE_SETTLE_MS);
     }
 
     private void startPonderingReplies(final Board postMoveBoard, final boolean ourSideWhite) {
@@ -1189,18 +1239,20 @@ public class FloatingBotService extends Service {
     }
 
     private boolean isRedHighlightPixel(int col) {
+        // Theme "Classic" last-move highlights: RGBA(188,0,66,225) & RGBA(120,0,41,225)
         int r = Color.red(col);
         int g = Color.green(col);
         int b = Color.blue(col);
-        return r > g + 35 && r > b + 35
+        return r > 100 && r > g + 55 && r > b + 40
                 && (r > 2.0f * g || (r > 130 && (r - g) > 85 && (g - b) < 38));
     }
 
     private boolean isBlueHighlightPixel(int col) {
+        // Theme "Classic" legal-move/selection highlight: RGBA(43,165,232,225) -> (66,171,226) / (59,162,216)
         int r = Color.red(col);
         int g = Color.green(col);
         int b = Color.blue(col);
-        return b > r + 20 && b > g + 10;
+        return b > r + 55 && b > g + 20;
     }
 
     private int detectSquareColorHighlightSafe(
@@ -1518,7 +1570,7 @@ public class FloatingBotService extends Service {
         int r = Color.red(col);
         int g = Color.green(col);
         int b = Color.blue(col);
-        return r > 180 && g > 170 && b > 150 && Math.abs(r - b) < 45;
+        return r > 180 && g > 170 && b > 155 && Math.abs(r - b) < 42 && (r - g) < 50 && b <= r + 40;
     }
 
     private boolean isWhiteOutlinePixel(int col) {
@@ -1532,7 +1584,7 @@ public class FloatingBotService extends Service {
         int r = Color.red(col);
         int g = Color.green(col);
         int b = Color.blue(col);
-        return r < 45 && g < 45 && b < 45 && Math.abs(r - b) <= 12;
+        return r < 50 && g < 50 && b < 50 && Math.abs(r - b) <= 15 && (r - g) < 25;
     }
 
     private int clampX(int x) {

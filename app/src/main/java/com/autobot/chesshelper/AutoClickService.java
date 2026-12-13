@@ -47,7 +47,7 @@ public class AutoClickService extends AccessibilityService {
     }
 
     public static void tap(float x, float y) {
-        tapHold(x, y, 120);
+        tapHold(x, y, 90);
     }
 
     public static void tapHold(float x, float y, long durationMs) {
