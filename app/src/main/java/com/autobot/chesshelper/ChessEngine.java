@@ -1,6 +1,7 @@
 package com.autobot.chesshelper;
 
 import android.content.Context;
+import android.util.Log;
 
 import com.github.bhlangonijr.chesslib.Board;
 import com.github.bhlangonijr.chesslib.File;
@@ -117,19 +118,65 @@ public class ChessEngine {
     private BufferedReader sfReader;
     private BufferedWriter sfWriter;
     private boolean stockfishReady = false;
+    private boolean stockfishJniActive = false;
+    private String lastStockfishError = "";
     private int skillLevel = 20;
+
+    private static final boolean JNI_LIBRARY_LOADED;
+    private static final String JNI_LOAD_ERROR;
+
+    static {
+        boolean loaded = false;
+        String err = "";
+        try {
+            System.loadLibrary("stockfish_jni");
+            loaded = true;
+        } catch (Throwable t) {
+            err = t.toString();
+        }
+        JNI_LIBRARY_LOADED = loaded;
+        JNI_LOAD_ERROR = err;
+    }
+
+    private native boolean nativeInit();
+
+    private native void nativeSetSkillLevel(int level);
+
+    private native String nativeSearchFen(
+            String fen, int depth, long movetimeMs, String searchMoves);
 
     public ChessEngine() {
         resetBoard();
     }
 
     public synchronized boolean initStockfish(Context context) {
+        if (JNI_LIBRARY_LOADED) {
+            try {
+                if (nativeInit()) {
+                    nativeSetSkillLevel(skillLevel);
+                    stockfishJniActive = true;
+                    stockfishReady = true;
+                    lastStockfishError = "";
+                    return true;
+                }
+                lastStockfishError = "nativeInit() returned false";
+            } catch (Throwable t) {
+                lastStockfishError = "JNI init error: " + t;
+                Log.w("ChessAutoBot", lastStockfishError);
+            }
+        } else if (!JNI_LOAD_ERROR.isEmpty()) {
+            lastStockfishError = "JNI load failed: " + JNI_LOAD_ERROR;
+            Log.w("ChessAutoBot", lastStockfishError);
+        }
+
         if (context == null) return false;
         this.appContext = context.getApplicationContext();
         java.io.File sfFile = new java.io.File(
                 this.appContext.getApplicationInfo().nativeLibraryDir, "libstockfish.so");
         if (!sfFile.exists()) {
             stockfishReady = false;
+            lastStockfishError = "Missing binary: " + sfFile.getAbsolutePath();
+            Log.w("ChessAutoBot", lastStockfishError);
             return false;
         }
         if (!sfFile.canExecute()) {
@@ -151,6 +198,7 @@ public class ChessEngine {
 
             sendUciCommand("uci");
             if (!waitForToken("uciok", 3000L)) {
+                lastStockfishError = "UCI handshake timed out waiting for uciok";
                 stopStockfishProcess();
                 return false;
             }
@@ -161,12 +209,16 @@ public class ChessEngine {
             sendUciCommand("setoption name UCI_LimitStrength value false");
             sendUciCommand("isready");
             if (!waitForToken("readyok", 3000L)) {
+                lastStockfishError = "UCI handshake timed out waiting for readyok";
                 stopStockfishProcess();
                 return false;
             }
             stockfishReady = true;
+            lastStockfishError = "";
             return true;
         } catch (Exception e) {
+            lastStockfishError = "ProcessBuilder failed: " + e;
+            Log.w("ChessAutoBot", lastStockfishError);
             stopStockfishProcess();
             return false;
         }
@@ -174,6 +226,13 @@ public class ChessEngine {
 
     public synchronized void setSkillLevel(int level) {
         skillLevel = Math.max(0, Math.min(20, level));
+        if (stockfishJniActive) {
+            try {
+                nativeSetSkillLevel(skillLevel);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
         if (stockfishReady) {
             try {
                 sendUciCommand("setoption name Skill Level value " + skillLevel);
@@ -194,7 +253,12 @@ public class ChessEngine {
         return stockfishReady;
     }
 
+    public String getLastStockfishError() {
+        return lastStockfishError;
+    }
+
     public synchronized void destroy() {
+        stockfishJniActive = false;
         stopStockfishProcess();
     }
 
@@ -385,21 +449,7 @@ public class ChessEngine {
                 if (fixed[r][c] == -6) hasBlackKing = true;
             }
         }
-        if (!hasWhiteKing) {
-            Square wk = board.getKingSquare(Side.WHITE);
-            if (wk != null && wk != Square.NONE) {
-                fixed[7 - wk.getRank().ordinal()][wk.getFile().ordinal()] = 6;
-                hasWhiteKing = true;
-            }
-        }
-        if (!hasBlackKing) {
-            Square bk = board.getKingSquare(Side.BLACK);
-            if (bk != null && bk != Square.NONE) {
-                fixed[7 - bk.getRank().ordinal()][bk.getFile().ordinal()] = -6;
-                hasBlackKing = true;
-            }
-        }
-        if (!hasWhiteKing || !hasBlackKing) return false;
+        if (!ensureBothKingsPresent(fixed, hasWhiteKing, hasBlackKing)) return false;
         try {
             Board rebuilt = new Board();
             rebuilt.setEnableEvents(false);
@@ -409,6 +459,44 @@ public class ChessEngine {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    private boolean ensureBothKingsPresent(int[][] fixed, boolean hasWhiteKing, boolean hasBlackKing) {
+        if (!hasWhiteKing) {
+            int[] pos = findFallbackKingSquare(fixed, true);
+            if (pos == null) return false;
+            fixed[pos[0]][pos[1]] = 6;
+        }
+        if (!hasBlackKing) {
+            int[] pos = findFallbackKingSquare(fixed, false);
+            if (pos == null) return false;
+            fixed[pos[0]][pos[1]] = -6;
+        }
+        return true;
+    }
+
+    private int[] findFallbackKingSquare(int[][] fixed, boolean isWhite) {
+        Square oldKing = board.getKingSquare(isWhite ? Side.WHITE : Side.BLACK);
+        if (oldKing != null && oldKing != Square.NONE) {
+            int kr = 7 - oldKing.getRank().ordinal();
+            int kc = oldKing.getFile().ordinal();
+            if ((isWhite && fixed[kr][kc] > 0) || (!isWhite && fixed[kr][kc] < 0)) {
+                return new int[]{kr, kc};
+            }
+        }
+        for (int i = 0; i < 8; i++) {
+            int r = isWhite ? (7 - i) : i;
+            for (int d = 0; d < 8; d++) {
+                int c = 4 + ((d % 2 == 0) ? (d / 2) : -((d + 1) / 2));
+                if (c >= 0 && c < 8 && ((isWhite && fixed[r][c] > 0) || (!isWhite && fixed[r][c] < 0))) {
+                    return new int[]{r, c};
+                }
+            }
+        }
+        if (oldKing != null && oldKing != Square.NONE) {
+            return new int[]{7 - oldKing.getRank().ordinal(), oldKing.getFile().ordinal()};
+        }
+        return null;
     }
 
     public boolean syncWithOpponentMove(int[][] occEngine, boolean opponentIsWhite) {
@@ -435,21 +523,7 @@ public class ChessEngine {
                 if (fixed[r][c] == -6) hasBlackKing = true;
             }
         }
-        if (!hasWhiteKing) {
-            Square wk = board.getKingSquare(Side.WHITE);
-            if (wk != null && wk != Square.NONE) {
-                fixed[7 - wk.getRank().ordinal()][wk.getFile().ordinal()] = 6;
-                hasWhiteKing = true;
-            }
-        }
-        if (!hasBlackKing) {
-            Square bk = board.getKingSquare(Side.BLACK);
-            if (bk != null && bk != Square.NONE) {
-                fixed[7 - bk.getRank().ordinal()][bk.getFile().ordinal()] = -6;
-                hasBlackKing = true;
-            }
-        }
-        if (!hasWhiteKing || !hasBlackKing) return false;
+        if (!ensureBothKingsPresent(fixed, hasWhiteKing, hasBlackKing)) return false;
         try {
             Board rebuilt = new Board();
             rebuilt.setEnableEvents(false);
@@ -699,10 +773,32 @@ public class ChessEngine {
 
     /**
      * Reconciles internal board with live-screen occupancy when a desync leaves ghost pieces
-     * or missing pieces, keeping known piece identities wherever colors match.
+     * or missing pieces, keeping known piece identities wherever colors match, and checking
+     * whether a 2-ply pair from the current board cleanly reaches screenOccEngine.
      */
     public boolean reconcileWithLiveScreen(int[][] screenOccEngine, boolean sideToMoveIsWhite) {
-        if (matchesOccupancy(screenOccEngine)) return true;
+        if (matchesOccupancy(screenOccEngine)) {
+            ensureSideToMove(sideToMoveIsWhite);
+            return true;
+        }
+        try {
+            Board probe = board.clone();
+            probe.setEnableEvents(false);
+            probe.setSideToMove(sideToMoveIsWhite ? Side.WHITE : Side.BLACK);
+            for (Move m1 : probe.legalMoves()) {
+                probe.doMove(m1, false);
+                for (Move m2 : probe.legalMoves()) {
+                    probe.doMove(m2, false);
+                    if (countOccupancyMismatch(probe, screenOccEngine) == 0) {
+                        board = probe;
+                        return true;
+                    }
+                    probe.undoMove();
+                }
+                probe.undoMove();
+            }
+        } catch (Exception ignored) {
+        }
         return setBoardFromOccupancyFallback(screenOccEngine, sideToMoveIsWhite);
     }
 
@@ -760,20 +856,6 @@ public class ChessEngine {
             boolean maximizeCaptures) {
         if (!stockfishReady) return null;
         try {
-            sendUciCommand("position fen " + targetBoard.getFen());
-            String goPrefix = useDepthLimit
-                    ? ("go depth " + STOCKFISH_DEPTH + " movetime " + movetimeMs)
-                    : ("go movetime " + movetimeMs);
-            if (allowedMoves.size() < allLegalMoves.size() && !allowedMoves.isEmpty()) {
-                StringBuilder cmd = new StringBuilder(goPrefix).append(" searchmoves");
-                for (Move m : allowedMoves) {
-                    cmd.append(' ').append(m.toString().toLowerCase(Locale.US));
-                }
-                sendUciCommand(cmd.toString());
-            } else {
-                sendUciCommand(goPrefix);
-            }
-
             String[] pvUci = new String[3];
             int[] pvCp = new int[3];
             boolean[] pvIsMate = new boolean[3];
@@ -781,26 +863,70 @@ public class ChessEngine {
             deepestDepthHolder[0] = -1;
             String bestMoveToken = null;
 
-            long deadline = System.currentTimeMillis() + movetimeMs + 2000L;
-            while (System.currentTimeMillis() < deadline) {
-                String line = sfReader.readLine();
-                if (line == null) {
-                    stockfishReady = false;
+            String searchMovesJoined = "";
+            if (allowedMoves.size() < allLegalMoves.size() && !allowedMoves.isEmpty()) {
+                StringBuilder cmd = new StringBuilder();
+                for (Move m : allowedMoves) {
+                    if (cmd.length() > 0) cmd.append(' ');
+                    cmd.append(m.toString().toLowerCase(Locale.US));
+                }
+                searchMovesJoined = cmd.toString();
+            }
+
+            if (stockfishJniActive) {
+                int depthArg = useDepthLimit ? STOCKFISH_DEPTH : 0;
+                String rawOut = nativeSearchFen(
+                        targetBoard.getFen(), depthArg, movetimeMs, searchMovesJoined);
+                if (rawOut == null || rawOut.isEmpty()) {
                     return null;
                 }
-                if (line.startsWith("info ") && line.contains(" pv ")) {
-                    parseMultiPvInfo(line, pvUci, pvCp, pvIsMate, pvMateIn, deepestDepthHolder);
-                } else if (line.startsWith("bestmove")) {
-                    String[] parts = line.trim().split("\\s+");
-                    if (parts.length >= 2 && !"(none)".equals(parts[1])) {
-                        bestMoveToken = parts[1];
+                String[] lines = rawOut.split("\\r?\\n");
+                for (String line : lines) {
+                    if (line.startsWith("info ") && line.contains(" pv ")) {
+                        parseMultiPvInfo(line, pvUci, pvCp, pvIsMate, pvMateIn, deepestDepthHolder);
+                    } else if (line.startsWith("bestmove")) {
+                        String[] parts = line.trim().split("\\s+");
+                        if (parts.length >= 2 && !"(none)".equals(parts[1])) {
+                            bestMoveToken = parts[1];
+                        }
                     }
-                    break;
+                }
+            } else {
+                sendUciCommand("position fen " + targetBoard.getFen());
+                String goPrefix = useDepthLimit
+                        ? ("go depth " + STOCKFISH_DEPTH + " movetime " + movetimeMs)
+                        : ("go movetime " + movetimeMs);
+                if (!searchMovesJoined.isEmpty()) {
+                    sendUciCommand(goPrefix + " searchmoves " + searchMovesJoined);
+                } else {
+                    sendUciCommand(goPrefix);
+                }
+
+                long deadline = System.currentTimeMillis() + movetimeMs + 2000L;
+                while (System.currentTimeMillis() < deadline) {
+                    String line = sfReader.readLine();
+                    if (line == null) {
+                        stockfishReady = false;
+                        return null;
+                    }
+                    if (line.startsWith("info ") && line.contains(" pv ")) {
+                        parseMultiPvInfo(line, pvUci, pvCp, pvIsMate, pvMateIn, deepestDepthHolder);
+                    } else if (line.startsWith("bestmove")) {
+                        String[] parts = line.trim().split("\\s+");
+                        if (parts.length >= 2 && !"(none)".equals(parts[1])) {
+                            bestMoveToken = parts[1];
+                        }
+                        break;
+                    }
+                }
+
+                if (bestMoveToken == null) {
+                    sendUciCommand("stop");
+                    return null;
                 }
             }
 
             if (bestMoveToken == null) {
-                sendUciCommand("stop");
                 return null;
             }
 

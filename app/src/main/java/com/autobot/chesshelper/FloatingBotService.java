@@ -53,7 +53,7 @@ import java.util.concurrent.Executors;
 public class FloatingBotService extends Service {
     private static final String TAG = "ChessAutoBot";
     private static final String CHANNEL_ID = "ChessBotChannel";
-    private static final String PREFS_NAME = "ChessBotTemplates";
+    private static final String PREFS_NAME = "ChessBotTemplatesV2";
     private static final String CALIB_PREFS = "ChessBotCalib";
 
     private static final long AD_CHECK_INTERVAL_MS = 120000L; // 2 minutes
@@ -188,6 +188,9 @@ public class FloatingBotService extends Service {
             @Override
             public void run() {
                 boolean sfOk = chessEngine.initStockfish(appCtx);
+                if (!sfOk) {
+                    Log.w(TAG, "Stockfish init failed: " + chessEngine.getLastStockfishError());
+                }
                 if (!isBotRunning) {
                     setStateText(" IDLE|" + (sfOk ? "SF" : "AB") + " ");
                 }
@@ -699,9 +702,9 @@ public class FloatingBotService extends Service {
     }
 
     /**
-     * Brackets the predicted 15-deg tilted orthographic board region, scans the middle 4 columns
-     * vertically for the 8-row checkered luminance pattern (ignoring wooden captured-piece trays),
-     * and refines exact boardLeft, boardTop, boardWidth, and boardHeight.
+     * Refines boardLeft and boardTop around the exact 15-deg tilted orthographic geometry
+     * by matching the 7 interior row/column lines within +-0.45*cellH / +-0.30*cellW max,
+     * so piece sprites or wooden trays can never shift the grid by a whole square.
      */
     private void calibrateBoardFromBitmap(Bitmap bmp) {
         float approxWidth = screenW * BOARD_WIDTH_RATIO;
@@ -709,9 +712,10 @@ public class FloatingBotService extends Service {
         float approxLeft = (screenW - approxWidth) * 0.5f;
         float approxTop = (screenH * 0.5f + screenW * BOARD_CENTER_Y_SHIFT) - approxHeight * 0.5f;
         float approxCellW = approxWidth / 8f;
+        float approxCellH = approxHeight / 8f;
 
-        int yMin = clampY((int) (approxTop - screenH * 0.06f));
-        int yMax = clampY((int) (approxTop + approxHeight + screenH * 0.06f));
+        int yMin = clampY((int) (approxTop - screenH * 0.05f));
+        int yMax = clampY((int) (approxTop + approxHeight + screenH * 0.05f));
 
         int x2 = clampX((int) (approxLeft + 2.18f * approxCellW));
         int x3 = clampX((int) (approxLeft + 3.18f * approxCellW));
@@ -732,53 +736,39 @@ public class FloatingBotService extends Service {
             }
         }
 
-        List<Integer> rDiffs = new ArrayList<>();
-        for (int i = 1; i < rowTransitions.size(); i++) {
-            int gap = rowTransitions.get(i) - rowTransitions.get(i - 1);
-            if (gap >= screenW * 0.08f && gap <= screenW * 0.14f) {
-                rDiffs.add(gap);
+        int maxDy = Math.max(8, Math.round(approxCellH * 0.45f));
+        int bestDy = 0;
+        int bestRowHits = 0;
+        float bestRowErrSum = Float.MAX_VALUE;
+        for (int dy = -maxDy; dy <= maxDy; dy++) {
+            int hits = 0;
+            float errSum = 0f;
+            for (int k = 1; k <= 7; k++) {
+                float expected = approxTop + k * approxCellH + dy;
+                float minDist = Float.MAX_VALUE;
+                for (int ty : rowTransitions) {
+                    float dist = Math.abs(ty - expected);
+                    if (dist < minDist) minDist = dist;
+                }
+                if (minDist <= 5.5f) {
+                    hits++;
+                    errSum += minDist;
+                }
+            }
+            if (hits > bestRowHits || (hits == bestRowHits && hits > 0
+                    && (errSum < bestRowErrSum - 0.5f
+                    || (Math.abs(errSum - bestRowErrSum) <= 0.5f && Math.abs(dy) < Math.abs(bestDy))))) {
+                bestRowHits = hits;
+                bestDy = dy;
+                bestRowErrSum = errSum;
             }
         }
-        if (rDiffs.isEmpty()) {
-            return;
-        }
-        Collections.sort(rDiffs);
-        float cellH = rDiffs.get(rDiffs.size() / 2);
 
-        int bestStartIdx = 0;
-        int bestRun = 0;
-        for (int i = 0; i < rowTransitions.size(); i++) {
-            int run = 1;
-            for (int j = i + 1; j < rowTransitions.size(); j++) {
-                int gap = rowTransitions.get(j) - rowTransitions.get(j - 1);
-                if (Math.abs(gap - cellH) <= cellH * 0.25f) run++;
-                else break;
-            }
-            if (run > bestRun) {
-                bestRun = run;
-                bestStartIdx = i;
-            }
-        }
-        if (bestRun < 4) {
-            return;
-        }
+        float boardTop = (bestRowHits >= 4) ? (approxTop + bestDy) : approxTop;
 
-        float sumTop = 0f;
-        for (int k = 0; k < bestRun; k++) {
-            sumTop += rowTransitions.get(bestStartIdx + k) - (k + 1) * cellH;
-        }
-        float boardTop = sumTop / bestRun;
-        int yRow0 = clampY((int) (boardTop + 0.18f * cellH));
-        float row0Diff = ((lum(bmp.getPixel(x2, yRow0)) - lum(bmp.getPixel(x3, yRow0)))
-                        + (lum(bmp.getPixel(x4, yRow0)) - lum(bmp.getPixel(x5, yRow0)))) * 0.5f;
-        if (Math.abs(row0Diff) < 20f) {
-            boardTop += cellH;
-        }
-        float boardHeight = 8f * cellH;
-
-        // Measure horizontal column edges across middle empty rows (r = 3, 4)
-        int yR3 = clampY((int) (boardTop + 3.5f * cellH));
-        int yR4 = clampY((int) (boardTop + 4.5f * cellH));
+        // Horizontal alignment across empty center rows (r = 3, 4) bounded to +-0.30*cellW
+        int yR3 = clampY((int) (boardTop + 3.18f * approxCellH));
+        int yR4 = clampY((int) (boardTop + 4.18f * approxCellH));
         List<Integer> colTransitions = new ArrayList<>();
         prevSign = 0;
         for (int x = 0; x < screenW; x++) {
@@ -792,52 +782,45 @@ public class FloatingBotService extends Service {
             }
         }
 
-        List<Integer> cDiffs = new ArrayList<>();
-        for (int i = 1; i < colTransitions.size(); i++) {
-            int gap = colTransitions.get(i) - colTransitions.get(i - 1);
-            if (gap >= screenW * 0.08f && gap <= screenW * 0.14f) {
-                cDiffs.add(gap);
-            }
-        }
-
-        float cellW = approxCellW;
-        if (!cDiffs.isEmpty()) {
-            Collections.sort(cDiffs);
-            cellW = cDiffs.get(cDiffs.size() / 2);
-        }
-        float boardWidth = 8f * cellW;
-        // Enforce known 15-deg tilt aspect ratio if measured height drifts beyond 5%
-        if (Math.abs(boardHeight - boardWidth * BOARD_TILT_COS15) > boardWidth * 0.05f) {
-            float midY = boardTop + boardHeight * 0.5f;
-            boardHeight = boardWidth * BOARD_TILT_COS15;
-            boardTop = midY - boardHeight * 0.5f;
-            cellH = boardHeight / 8f;
-        }
-        float boardLeft = (screenW - boardWidth) / 2f;
-
-        if (colTransitions.size() >= 5) {
-            float sumL = 0f;
-            int cntL = 0;
-            for (int i = 0; i < colTransitions.size(); i++) {
-                if (i == 0 || Math.abs((colTransitions.get(i) - colTransitions.get(i - 1)) - cellW) <= cellW * 0.25f) {
-                    sumL += colTransitions.get(i) - (cntL + 1) * cellW;
-                    cntL++;
+        int maxDx = Math.max(6, Math.round(approxCellW * 0.30f));
+        int bestDx = 0;
+        int bestColHits = 0;
+        float bestColErrSum = Float.MAX_VALUE;
+        for (int dx = -maxDx; dx <= maxDx; dx++) {
+            int hits = 0;
+            float errSum = 0f;
+            for (int k = 1; k <= 7; k++) {
+                float expected = approxLeft + k * approxCellW + dx;
+                float minDist = Float.MAX_VALUE;
+                for (int tx : colTransitions) {
+                    float dist = Math.abs(tx - expected);
+                    if (dist < minDist) minDist = dist;
+                }
+                if (minDist <= 5.5f) {
+                    hits++;
+                    errSum += minDist;
                 }
             }
-            if (cntL >= 4) {
-                boardLeft = sumL / cntL;
+            if (hits > bestColHits || (hits == bestColHits && hits > 0
+                    && (errSum < bestColErrSum - 0.5f
+                    || (Math.abs(errSum - bestColErrSum) <= 0.5f && Math.abs(dx) < Math.abs(bestDx))))) {
+                bestColHits = hits;
+                bestDx = dx;
+                bestColErrSum = errSum;
             }
         }
+
+        float boardLeft = (bestColHits >= 4) ? (approxLeft + bestDx) : approxLeft;
 
         calBaseLeft = boardLeft;
         calBaseTop = boardTop;
-        calBaseWidth = boardWidth;
-        calBaseHeight = boardHeight;
+        calBaseWidth = approxWidth;
+        calBaseHeight = approxHeight;
         hasAutoCalibrated = true;
 
         Log.i(TAG, String.format(Locale.US,
-                "Auto-calibrated 8x8 board: left=%.1f top=%.1f w=%.1f h=%.1f cellW=%.2f cellH=%.2f",
-                calBaseLeft, calBaseTop, calBaseWidth, calBaseHeight, cellW, cellH));
+                "Auto-calibrated 8x8 board (rHits=%d cHits=%d): left=%.1f top=%.1f w=%.1f h=%.1f",
+                bestRowHits, bestColHits, calBaseLeft, calBaseTop, calBaseWidth, calBaseHeight));
     }
 
     /**
@@ -1001,15 +984,36 @@ public class FloatingBotService extends Service {
 
         if (chosenMove == null || !chessEngine.isMoveValidOnLiveScreen(
                 chosenMove[0], chosenMove[1], chosenMove[2], chosenMove[3], occEngine, playAsWhite)) {
-            // Desync with live screen: repair piece types & reconcile occupancy mismatches before retrying
-            repairBoardFromTemplates(bmp, boardLeft, boardTop, cellW, cellH, occScreen);
+            // Auto-recover from DESYNC without stalling:
+            // 1) Try syncing opponent move with RED highlights + tolerance
+            chessEngine.syncAndGetOpponentMove(occEngine, redEngine, !playAsWhite, 1);
+            chosenMove = chessEngine.getBestMove(playAsWhite, occEngine, blacklistedMoves);
+            usedPrecomputed = false;
+        }
+        if (chosenMove == null || !chessEngine.isMoveValidOnLiveScreen(
+                chosenMove[0], chosenMove[1], chosenMove[2], chosenMove[3], occEngine, playAsWhite)) {
+            // 2) Reconcile 2-ply / occupancy mismatches & clear blacklist if needed
+            if (!blacklistedMoves.isEmpty()) {
+                blacklistedMoves.clear();
+            }
             chessEngine.reconcileWithLiveScreen(occEngine, playAsWhite);
             chosenMove = chessEngine.getBestMove(playAsWhite, occEngine, blacklistedMoves);
             usedPrecomputed = false;
         }
         if (chosenMove == null || !chessEngine.isMoveValidOnLiveScreen(
                 chosenMove[0], chosenMove[1], chosenMove[2], chosenMove[3], occEngine, playAsWhite)) {
-            setStateText(" " + getEngineTag() + " DESYNC ");
+            // 3) Re-calibrate board bounds & repair pieces from templates, then reconcile cleanly
+            calibrateBoardFromBitmap(bmp);
+            grid = getEffectiveBoardGrid();
+            repairBoardFromTemplates(bmp, grid[0], grid[1], grid[2], grid[3], occScreen);
+            chessEngine.reconcileWithLiveScreen(occEngine, playAsWhite);
+            chosenMove = chessEngine.getBestMove(playAsWhite, occEngine, blacklistedMoves);
+            usedPrecomputed = false;
+        }
+        if (chosenMove == null || !chessEngine.isMoveValidOnLiveScreen(
+                chosenMove[0], chosenMove[1], chosenMove[2], chosenMove[3], occEngine, playAsWhite)) {
+            Log.w(TAG, "DESYNC unresolved after recovery attempts; skipping frame");
+            setStateText(" " + getEngineTag() + " RETRY ");
             return;
         }
 
@@ -1265,12 +1269,12 @@ public class FloatingBotService extends Service {
     }
 
     private boolean isRedHighlightPixel(int col) {
-        // Theme "Classic" last-move highlights: RGBA(188,0,66,225) & RGBA(120,0,41,225)
+        // Theme "Classic" last-move highlights: light coral ~(177,78,57) and dark crimson ~(86,20,32)
         int r = Color.red(col);
         int g = Color.green(col);
         int b = Color.blue(col);
-        return r > 100 && r > g + 55 && r > b + 40
-                && (r > 2.0f * g || (r > 130 && (r - g) > 85 && (g - b) < 38));
+        return r > 70 && r > g + 48 && r > b + 38
+                && (r > 1.9f * g || (r > 130 && (r - g) > 80));
     }
 
     private boolean isBlueHighlightPixel(int col) {

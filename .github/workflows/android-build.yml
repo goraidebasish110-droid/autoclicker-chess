@@ -40,12 +40,24 @@ jobs:
 
           git clone --depth 1 --branch sf_11 https://github.com/official-stockfish/Stockfish.git /tmp/stockfish-src
           SRCS="/tmp/stockfish-src/src/*.cpp /tmp/stockfish-src/src/syzygy/tbprobe.cpp"
-          COMMON_FLAGS="-std=c++11 -O3 -DNDEBUG -fno-exceptions -fPIE -pie -static-libstdc++ -latomic -Wno-deprecated-declarations -I/tmp/stockfish-src/src -I/tmp/stockfish-src/src/syzygy"
+          JNI_SRCS=""
+          for f in /tmp/stockfish-src/src/*.cpp; do
+            if [ "$(basename "$f")" != "main.cpp" ]; then
+              JNI_SRCS="$JNI_SRCS $f"
+            fi
+          done
+          JNI_SRCS="$JNI_SRCS /tmp/stockfish-src/src/syzygy/tbprobe.cpp app/src/main/cpp/stockfish_jni.cpp"
+
+          COMMON_BASE="-std=c++11 -O3 -DNDEBUG -fno-exceptions -static-libstdc++ -latomic -Wno-deprecated-declarations -I/tmp/stockfish-src/src -I/tmp/stockfish-src/src/syzygy"
+          EXE_FLAGS="$COMMON_BASE -fPIE -pie"
+          JNI_FLAGS="$COMMON_BASE -shared -fPIC -llog"
 
           mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
-          "$TOOLCHAIN/aarch64-linux-android26-clang++" $COMMON_FLAGS -DIS_64BIT $SRCS -o app/src/main/jniLibs/arm64-v8a/libstockfish.so
-          "$TOOLCHAIN/armv7a-linux-androideabi26-clang++" $COMMON_FLAGS -DNO_PREFETCH $SRCS -o app/src/main/jniLibs/armeabi-v7a/libstockfish.so
-          "$TOOLCHAIN/llvm-strip" app/src/main/jniLibs/arm64-v8a/libstockfish.so app/src/main/jniLibs/armeabi-v7a/libstockfish.so
+          "$TOOLCHAIN/aarch64-linux-android26-clang++" $EXE_FLAGS -DIS_64BIT $SRCS -o app/src/main/jniLibs/arm64-v8a/libstockfish.so
+          "$TOOLCHAIN/armv7a-linux-androideabi26-clang++" $EXE_FLAGS -DNO_PREFETCH $SRCS -o app/src/main/jniLibs/armeabi-v7a/libstockfish.so
+          "$TOOLCHAIN/aarch64-linux-android26-clang++" $JNI_FLAGS -DIS_64BIT $JNI_SRCS -o app/src/main/jniLibs/arm64-v8a/libstockfish_jni.so
+          "$TOOLCHAIN/armv7a-linux-androideabi26-clang++" $JNI_FLAGS -DNO_PREFETCH $JNI_SRCS -o app/src/main/jniLibs/armeabi-v7a/libstockfish_jni.so
+          "$TOOLCHAIN/llvm-strip" app/src/main/jniLibs/*/*.so
           ls -lh app/src/main/jniLibs/*/*
 
       - name: Grant execute permission for gradlew
@@ -55,7 +67,9 @@ jobs:
         run: ./gradlew assembleDebug
 
       - name: Verify Stockfish in APK
-        run: unzip -l app/build/outputs/apk/debug/app-debug.apk | grep libstockfish.so
+        run: |
+          unzip -l app/build/outputs/apk/debug/app-debug.apk | grep libstockfish.so
+          unzip -l app/build/outputs/apk/debug/app-debug.apk | grep libstockfish_jni.so
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
